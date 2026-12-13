@@ -601,7 +601,7 @@ def tp_index(tp_name: str) -> int:
     return int(match.group(1))
 
 
-def walk_completeness(rows, tp_start: int, tp_end: int) -> list[dict]:
+def walk_completeness(rows, tp_start: int, tp_end: int, excluded=()) -> list[dict]:
     """Aggregate per-attempt ownership rows into walk-level completeness.
 
     ``rows`` is any iterable of mappings with ``tp``, ``WalkID`` and
@@ -616,7 +616,7 @@ def walk_completeness(rows, tp_start: int, tp_end: int) -> list[dict]:
     """
     if tp_end < tp_start:
         raise ValueError(f"empty locus interval [{tp_start}, {tp_end}]")
-    expected = set(range(int(tp_start), int(tp_end) + 1))
+    expected = set(range(int(tp_start), int(tp_end) + 1)) - {int(t) for t in excluded}
 
     attempted: dict[int, set[int]] = {}
     passed: dict[int, set[int]] = {}
@@ -1071,12 +1071,14 @@ def _main() -> None:
                     help="First 0-based genomic locus TP index (inclusive).")
     ap.add_argument("--replication_tp_end", type=int, default=21,
                     help="Last 0-based genomic locus TP index (inclusive).")
+    ap.add_argument("--exclude_tp", type=int, nargs="*", default=[],
+                    help="0-based TP indices left out of the locus set.")
     args = ap.parse_args()
 
     with open(args.status_csv, newline="") as handle:
         rows = list(csv.DictReader(handle))
     summary = walk_completeness(
-        rows, args.replication_tp_start, args.replication_tp_end)
+        rows, args.replication_tp_start, args.replication_tp_end, args.exclude_tp)
 
     out_csv = args.out_csv or os.path.join(
         os.path.dirname(os.path.abspath(args.status_csv)),
@@ -1089,7 +1091,8 @@ def _main() -> None:
     n_complete = sum(r["CenterOwnershipComplete"] for r in summary)
     print(f"Loci interval: TP{args.replication_tp_start:03d}.."
           f"TP{args.replication_tp_end:03d} "
-          f"({args.replication_tp_end - args.replication_tp_start + 1} loci)")
+          f"({args.replication_tp_end - args.replication_tp_start + 1 - len(set(args.exclude_tp))} loci"
+          + (f", excluded {sorted(set(args.exclude_tp))}" if args.exclude_tp else "") + ")")
     print(f"Walks: {len(summary):,}   CenterOwnershipComplete: {n_complete:,}"
           + (f" ({n_complete / len(summary) * 100:.2f}%)" if summary else ""))
     print(f"Saved {out_csv}")

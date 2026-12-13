@@ -72,6 +72,8 @@ _ap.add_argument('--preprocess-nlm', dest='preprocess_nlm', type=float, nargs=3,
 _ap.add_argument('--no-preprocess', '--no_preprocess', dest='no_preprocess',
                  action='store_true',
                  help='Disable image preprocessing before fitting.')
+_ap.add_argument('--exclude_tp', type=int, nargs='*', default=[],
+                 help='0-based TP indices to skip entirely (not fitted, no rows)')
 _ap.add_argument('--source', choices=['tiff', 'dat'], default='tiff',
                  help="Image source: per-TP TIFFs (default) or raw Vutara .dat.")
 _ap.add_argument('--input_dir', default=None,
@@ -441,6 +443,9 @@ with open(out_csv, 'w', newline='') as csvfile:
             dat_io.iter_timepoints(src_dir, 0, _args.source)):
         if tp_idx >= n_tp:
             break
+        if _own.tp_index(tp_name) in _args.exclude_tp:
+            print(f'[{tp_idx+1}/{n_tp}] {tp_name} excluded (--exclude_tp), not fitted', flush=True)
+            continue
         print(f'[{tp_idx+1}/{n_tp}] {tp_name}...', flush=True)
 
         img = img.astype(np.float64)

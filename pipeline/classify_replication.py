@@ -275,7 +275,7 @@ REASON_ALL_FITS_FAILED = 'all_localization_fits_failed'
 REASON_NO_ATTEMPTS_IN_RANGE = 'no_localization_attempt_in_configured_range'
 
 
-def _read_attempt_ledger(path, tp_start, tp_end):
+def _read_attempt_ledger(path, tp_start, tp_end, excluded=()):
     """Attempted walks and their per-locus outcome, from the ledger.
 
     Returns ``{walk_id: {'rejected': {tp}, 'failed': {tp}, 'accepted': {tp}}}``
@@ -330,7 +330,7 @@ def _read_attempt_ledger(path, tp_start, tp_end):
                 tp = _tp_index(label)
             except ValueError:
                 continue
-            if not (tp_start <= tp <= tp_end):
+            if not (tp_start <= tp <= tp_end) or tp in excluded:
                 continue
             # One authoritative reading (pipeline/center_ownership.py). A blank
             # fit_ret_code used to fall through to 'accepted' here, which put an
@@ -439,6 +439,8 @@ def main() -> None:
                    default=REPLICATION_TP_START_DEFAULT)
     p.add_argument('--replication_tp_end', type=int,
                    default=REPLICATION_TP_END_DEFAULT)
+    p.add_argument('--exclude_tp', type=int, nargs='*', default=[],
+                   help='0-based TP indices left out of the genomic loci')
     p.add_argument('--no_annotate', action='store_true',
                    help='Only write the classification CSV; do not annotate the '
                         'drift-corrected CSVs.')
@@ -510,7 +512,8 @@ def main() -> None:
     try:
         arm_a, arm_b = build_replichores(
             args.ori_tp, args.ter_tp,
-            args.replication_tp_start, args.replication_tp_end)
+            args.replication_tp_start, args.replication_tp_end,
+            args.exclude_tp)
     except ValueError as exc:
         p.error(str(exc))
 
@@ -597,7 +600,7 @@ def main() -> None:
                 try:
                     attempted = _read_attempt_ledger(
                         ledger_path, args.replication_tp_start,
-                        args.replication_tp_end)
+                        args.replication_tp_end, set(args.exclude_tp))
                 except LedgerValidationError as exc:
                     raise LedgerValidationError(_ledger_failure(
                         str(exc), path=ledger_path, required=required,
@@ -744,6 +747,7 @@ def main() -> None:
             'ori_tp': args.ori_tp, 'ter_tp': args.ter_tp,
             'replication_tp_start': args.replication_tp_start,
             'replication_tp_end': args.replication_tp_end,
+            'excluded_tps': sorted(set(args.exclude_tp)),
             'arm_a': arm_a, 'arm_b': arm_b,
         },
         'unchanged_by_this_step': [

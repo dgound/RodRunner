@@ -82,18 +82,20 @@ def build_replichores(
         ter_tp: int,
         tp_start: int = REPLICATION_TP_START_DEFAULT,
         tp_end: int = REPLICATION_TP_END_DEFAULT,
+        excluded=(),
 ) -> tuple[list[int], list[int]]:
     """Return the two circular genomic paths from Ori to Ter.
 
     Bounds are inclusive 0-based TP filename indices. Numeric TP order within
-    the selected range must match genomic order.
+    the selected range must match genomic order. ``excluded`` TPs are left out
+    of the paths, so their neighbours become adjacent.
     """
     if tp_start < 0:
         raise ValueError(f'tp_start={tp_start} must be >= 0')
     if tp_end < tp_start:
         raise ValueError(
             f'tp_end={tp_end} must be >= tp_start={tp_start}')
-    order = list(range(tp_start, tp_end + 1))
+    order = [tp for tp in range(tp_start, tp_end + 1) if tp not in set(excluded)]
     for name, value in (('ori_tp', ori_tp), ('ter_tp', ter_tp)):
         if value not in order:
             raise ValueError(

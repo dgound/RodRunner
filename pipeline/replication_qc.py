@@ -1321,8 +1321,9 @@ def run(args):
     # have different SNR characteristics and can fire spurious 2-spot fits.
     call_start_0 = args.replication_tp_start
     call_end_0 = args.replication_tp_end
+    excluded = set(args.exclude_tp)
     arm_a, arm_b = build_replichores(
-        args.ori_tp, args.ter_tp, call_start_0, call_end_0)
+        args.ori_tp, args.ter_tp, call_start_0, call_end_0, excluded)
     print(f'Replication-call TP range (1-based, inclusive): '
           f'[{call_start_0 + 1}, {call_end_0 + 1}]  '
           f'(out-of-range TPs get replication_confirmed=0)')
@@ -1367,6 +1368,9 @@ def run(args):
     for tp_idx, (tp_name, img) in enumerate(dat_io.iter_timepoints(src_dir, 0, args.source)):
         if tp_idx >= n_use:
             break
+        if _tp_index_0based(tp_name) in excluded:
+            print(f'[{tp_idx+1}/{n_use}] {tp_name} excluded (--exclude_tp), skipped')
+            continue
         img = img.astype(np.float64)
         if img.shape != masks.shape:
             raise ValueError(
@@ -2090,6 +2094,7 @@ def run(args):
     summary_rows = [
         row for row in out_rows
         if summary_start_0 <= _tp_index_0based(row['tp']) <= summary_end_0
+        and _tp_index_0based(row['tp']) not in excluded
     ]
     if not summary_rows:
         raise ValueError(
@@ -2105,7 +2110,7 @@ def run(args):
         wid = int(row['WalkID'])
         all_rows_by_walk[wid].append(row)
         tp_i = _tp_index_0based(row['tp'])
-        if summary_start_0 <= tp_i <= summary_end_0:
+        if summary_start_0 <= tp_i <= summary_end_0 and tp_i not in excluded:
             rows_by_walk[wid].append(row)
 
     evaluable_statuses = EVALUABLE_STATUSES
@@ -2650,6 +2655,9 @@ def _parse_args():
              '0-based TP filename index (inclusive). '
              f'Default: {REPLICATION_TP_END_DEFAULT} = '
              f'TP{REPLICATION_TP_END_DEFAULT:03d}.')
+    p.add_argument(
+        '--exclude_tp', type=_non_negative_int, nargs='*', default=[],
+        help='0-based TP indices left out of the genomic loci (skipped).')
     p.add_argument(
         '--ori_tp', type=_non_negative_int, default=ORI_TP_DEFAULT,
         help='Ori genomic bin as a 0-based TP filename index. '

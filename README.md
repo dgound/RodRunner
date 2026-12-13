@@ -162,6 +162,7 @@ With `--source tiff`, or when no `data.json` is found, the fallback is
 | `--mask-dilation-xy-px` | `3` | XY mask dilation in pixels |
 | `--chromatic-registration` | `off` | Chromatic registration: `off` or `metadata` |
 | `--min-spot-sep-nm` | `500` | 3D spot separation gate in nm |
+| `--min-spot-sep-xy-nm` | `0` | Lateral spot separation gate in nm, on the 95 % lower bound; `0` = off |
 | `--min-amp-ratio` | `0.5` | Amplitude ratio gate |
 | `--se-correction-factor` | `10.0` | SE correction factor for LCB gate |
 
@@ -173,6 +174,7 @@ With `--source tiff`, or when no `data.json` is found, the fallback is
 | `--ter-tp` | `7` | Ter timepoint index (0-based) |
 | `--replication-tp-start` | `2` | First genomic locus TP (0-based) |
 | `--replication-tp-end` | `21` | Last genomic locus TP (0-based) |
+| `--exclude-tp` | none | Genomic locus TP(s), 0-based, to skip: not fitted, not required for full coverage, not scored |
 
 ### Drift correction and movement QC
 

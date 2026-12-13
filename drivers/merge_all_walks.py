@@ -97,7 +97,8 @@ def _configured_locus_order(locdir, explicit=None):
         return None
     if end < start:
         return None
-    return list(range(start, end + 1))
+    excluded = {int(tp) for tp in hierarchy.get('excluded_tps') or []}
+    return [tp for tp in range(start, end + 1) if tp not in excluded]
 
 
 def _walk_ownership_frame(locdir, locus_order):

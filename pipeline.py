@@ -108,6 +108,9 @@ def parse_args(argv=None):
                        help='Chromatic registration mode (default: off)')
     gates.add_argument('--min-spot-sep-nm', type=float, default=500.0,
                        help='3D spot separation gate in nm (default: 500)')
+    gates.add_argument('--min-spot-sep-xy-nm', type=float, default=0.0,
+                       help='Lateral spot separation gate in nm, on the 95%% '
+                            'lower bound; 0 = off (default: 0)')
     gates.add_argument('--min-amp-ratio', type=float, default=0.5,
                        help='Amplitude ratio gate (default: 0.5)')
     gates.add_argument('--se-correction-factor', type=float, default=10.0,
@@ -122,6 +125,10 @@ def parse_args(argv=None):
                         help='First genomic locus TP index, 0-based (default: 2)')
     layout.add_argument('--replication-tp-end', type=int, default=21,
                         help='Last genomic locus TP index, 0-based (default: 21)')
+    layout.add_argument('--exclude-tp', type=int, nargs='+', default=[],
+                        metavar='TP',
+                        help='Genomic locus TP index(es), 0-based, to skip: not '
+                             'fitted, not required for full coverage, not scored')
 
     drift = p.add_argument_group('drift correction')
     drift.add_argument('--drift-xy-method',
@@ -278,6 +285,8 @@ def process_location(loc, args, work, env):
         src_args = ['--source', 'tiff']
 
     chrom_args = ['--chromatic-registration', args.chromatic_registration]
+    excl_args = (['--exclude_tp'] + [str(t) for t in args.exclude_tp]
+                 if args.exclude_tp else [])
 
     # --- 1. Segmentation ---
     if not args.skip_segmentation:
@@ -317,7 +326,7 @@ def process_location(loc, args, work, env):
         py, os.path.join(pd, 'localize_probe0.py'),
         '--sigma_z_max', str(args.sigma_z_max),
         '--min_sbr', str(args.min_sbr),
-    ] + (['--no-preprocess'] if args.no_preprocess else [
+    ] + excl_args + (['--no-preprocess'] if args.no_preprocess else [
         '--preprocess-radius', str(args.preprocess_radius),
         '--preprocess-wavelet-levels', str(args.preprocess_wavelet_levels),
         '--preprocess-diffusion-iters', str(args.preprocess_diffusion_iters),
@@ -336,7 +345,7 @@ def process_location(loc, args, work, env):
         '--status_csv', status_csv,
         '--replication_tp_start', str(args.replication_tp_start),
         '--replication_tp_end', str(args.replication_tp_end),
-    ], env)
+    ] + excl_args, env)
 
     # --- 4. Localize 488 ---
     run_step('4. Localize 488', [
@@ -364,9 +373,10 @@ def process_location(loc, args, work, env):
         '--require_two_lobe_for_confirmation',
         '--replication_tp_start', str(args.replication_tp_start),
         '--replication_tp_end', str(args.replication_tp_end),
+    ] + excl_args + [
         '--ori_tp', str(args.ori_tp),
         '--ter_tp', str(args.ter_tp),
-        '--min_spot_sep_xy_nm', '0.0',
+        '--min_spot_sep_xy_nm', str(args.min_spot_sep_xy_nm),
         '--min_amp_ratio', str(args.min_amp_ratio),
         '--min_amp_recovery', '0.0',
         '--se_correction_factor', str(args.se_correction_factor),
@@ -419,7 +429,7 @@ def process_location(loc, args, work, env):
         '--ter_tp', str(args.ter_tp),
         '--replication_tp_start', str(args.replication_tp_start),
         '--replication_tp_end', str(args.replication_tp_end),
-    ], env)
+    ] + excl_args, env)
 
 
 def _copy_results(work, dst):
@@ -461,7 +471,8 @@ def run_merge(args, output_dir, env):
     if run_salvage:
         chromosome_order = ','.join(
             str(i) for i in range(args.replication_tp_start,
-                                  args.replication_tp_end + 1))
+                                  args.replication_tp_end + 1)
+            if i not in args.exclude_tp)
         expected = sorted(
             d.name for d in Path(output_dir).iterdir()
             if d.is_dir() and d.name.startswith(loc_prefix))
@@ -502,11 +513,20 @@ def run_walk_quality(args, output_dir, env):
         '--repeat_pair_1based', str(args.movement_pair[0]), str(args.movement_pair[1]),
         '--xy_pixel_nm', str(args.xy_pixel_nm),
         '--z_step_nm', str(args.z_step_nm),
-    ], env)
+    ] + (['--exclude_tp'] + [str(t) for t in args.exclude_tp]
+         if args.exclude_tp else []), env)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    for tp in args.exclude_tp:
+        if not args.replication_tp_start <= tp <= args.replication_tp_end:
+            print(f'--exclude-tp {tp} is outside the genomic loci '
+                  f'{args.replication_tp_start}..{args.replication_tp_end}', file=sys.stderr)
+            return 1
+        if tp in (args.ori_tp, args.ter_tp) or tp + 1 in args.movement_pair:
+            print(f'--exclude-tp {tp} is the Ori, Ter or a movement-pair TP', file=sys.stderr)
+            return 1
 
     if args.locations:
         locations = args.locations
@@ -551,10 +571,14 @@ def main(argv=None):
           f', preprocess={"off" if args.no_preprocess else "on"}')
     print(f'gates: amp_ratio>={args.min_amp_ratio}, '
           f'sep>={args.min_spot_sep_nm} nm, '
+          f'sep_xy>={args.min_spot_sep_xy_nm} nm, '
           f'SE_corr={args.se_correction_factor}x, '
           f'ownership={args.center_ownership}, '
           f'dilation={args.mask_dilation_xy_px} px')
     print(f'loci: TP{args.replication_tp_start:03d}..TP{args.replication_tp_end:03d}'
+          + (f' excluding {", ".join(f"TP{t:03d}" for t in sorted(args.exclude_tp))}'
+             if args.exclude_tp else '')
+          +
           f'  ori=TP{args.ori_tp:03d}  ter=TP{args.ter_tp:03d}')
     print(f'movement: {args.movement_policy}'
           + (f' ({args.movement_max_nm} nm, pair {args.movement_pair})'

@@ -296,17 +296,18 @@ def main(argv=None):
     ap.add_argument('--location_prefix', required=True)
     ap.add_argument('--tp_start', type=int, required=True, help='first genomic locus, 0-based TP index')
     ap.add_argument('--tp_end', type=int, required=True, help='last genomic locus, 0-based TP index')
+    ap.add_argument('--exclude_tp', type=int, nargs='*', default=[], help='0-based TP indices left out of the loci')
     ap.add_argument('--repeat_pair_1based', type=int, nargs=2, required=True, metavar=('FIRST', 'REPEAT'))
     ap.add_argument('--xy_pixel_nm', type=float, required=True)
     ap.add_argument('--z_step_nm', type=float, required=True)
     a = ap.parse_args(argv)
     merged = a.merged or os.path.join(a.base, 'merged')
-    loci = [f'TP{i:03d}' for i in range(a.tp_start, a.tp_end + 1)]
+    loci = [f'TP{i:03d}' for i in range(a.tp_start, a.tp_end + 1) if i not in a.exclude_tp]
     rep_a, rep_b = (f'TP{i - 1:03d}' for i in a.repeat_pair_1based)
     if not loci or rep_a not in loci or rep_b in loci:
         ap.error('require a nonempty locus range containing FIRST and excluding REPEAT')
     summary = dict(schema_version=2, column=COLUMN, columns=list(COLUMNS), aggregation='mean',
-                   loci=[loci[0], loci[-1]], repeat_pair=[rep_a, rep_b],
+                   loci=[loci[0], loci[-1]], excluded_tps=sorted(set(a.exclude_tp)), repeat_pair=[rep_a, rep_b],
                    xy_pixel_nm=a.xy_pixel_nm, z_step_nm=a.z_step_nm)
     walks = load(a.base, a.location_prefix, a.xy_pixel_nm, a.z_step_nm)
     analysis_keys = merged_keys(os.path.join(merged, MERGED_FILES[1]))
