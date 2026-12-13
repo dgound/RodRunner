@@ -15,6 +15,7 @@ import glob
 import argparse
 import json
 import dat_io
+from field_registration import estimate, translate
 from repair_cross_z_masks import main as repair_cross_z_main
 from finalize_cellpose_masks import main as finalize_cellpose_main
 from segmentation_3d import segment_3d
@@ -83,7 +84,11 @@ _ap.add_argument(
     '--diameter', type=int, default=20,
     help='Expected cell diameter in pixels for Cellpose. (default: %(default)s)',
 )
+_ap.add_argument('--field-registration', action='store_true',
+                 help='Track the field in raw probe 1 (488) before segmentation.')
 _args, _ = _ap.parse_known_args()
+if _args.field_registration and _args.segmentation_mode != '2p5d-zgated':
+    _ap.error('--field-registration requires --segmentation-mode 2p5d-zgated')
 
 # Output root. Env-overridable (PIPELINE_OUT) so independent pipeline runs can
 # proceed concurrently in their own trees; unset reproduces the historical
@@ -100,6 +105,17 @@ src_dir = _args.input_dir or indir
 n_have = dat_io.n_timepoints(src_dir, 2, _args.source)
 print(f'Found {n_have} DAPI timepoints ({_args.source})')
 
+registration = None
+if _args.field_registration:
+    fid_dir = src_dir if _args.source == 'dat' else os.path.join(PIPELINE_OUT, 'probe_1')
+    print('Estimating field translation from raw 488 images...', flush=True)
+    registration = estimate(dat_io.iter_timepoints(fid_dir, 1, _args.source))
+    if list(registration) != dat_io.timepoint_names(src_dir, 2, _args.source):
+        raise ValueError('488 and DAPI acquisition names do not match')
+    for tp, row in registration.items():
+        print(f'[488] {tp} dx={row["dx_px"]:.3f} dy={row["dy_px"]:.3f} px '
+              f'tiles={row["n_kept"]}/9 corr={row["median_correlation"]:.3f}')
+
 # Average first 5 TPs' DAPI for better SNR
 n_avg = min(5, n_have)
 print(f'Averaging DAPI from first {n_avg} TPs...')
@@ -108,8 +124,17 @@ for tp_idx, (tp_name, img) in enumerate(dat_io.iter_timepoints(src_dir, 2, _args
     if tp_idx >= n_avg:
         break
     img = img.astype(np.float32)
+    if registration is not None:
+        # Align only the segmentation average. Account for cropped edges so
+        # zero padding contributes no artificial dark rim to the average.
+        if tp_idx == 0:
+            counts = np.zeros(img.shape[1:], dtype=np.uint8)
+        row = registration[tp_name]
+        dy, dx = -row['dy_px'], -row['dx_px']
+        img = translate(img, dy, dx)
+        counts += translate(np.ones_like(counts), dy, dx)
     avg_img = img if avg_img is None else avg_img + img
-avg_img /= n_avg
+avg_img /= counts if registration is not None else n_avg
 print(f'  Averaged image shape: {avg_img.shape}, range: [{avg_img.min():.0f}, {avg_img.max():.0f}]')
 
 # Save averaged DAPI
@@ -224,6 +249,7 @@ if _args.segmentation_mode in ('2p5d', '2p5d-zgated'):
             masks_2d,
             dat_io.iter_timepoints(src_dir, 2, _args.source),
             failure_policy=_args.z_gate_failure_policy,
+            registration=registration,
         )
         z_support_path = os.path.join(outdir, 'z_support_2p5d.npz')
         z_support_summary_path = os.path.join(

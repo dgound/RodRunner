@@ -294,7 +294,7 @@ with open(out_csv, 'w', newline='') as csvfile:
         if z_support is not None:
             gate = z_support.select_tp(tp_name)
             fit_masks = materialize_labels(
-                labels_2d, nz, gate.z_min, gate.z_max,
+                z_support.labels_at(labels_2d, tp_name), nz, gate.z_min, gate.z_max,
                 fit_allowed=gate.fit_allowed,
                 label_ids=gate.label_ids,
             ).astype(np.int32, copy=False)

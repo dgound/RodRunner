@@ -17,8 +17,14 @@ from typing import Iterable, Mapping, Optional, Sequence, Tuple
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 
+if __package__:
+    from .field_registration import raw_labels, validate_registration
+else:
+    from field_registration import raw_labels, validate_registration
+
 
 SCHEMA_VERSION = "1.0"
+REGISTERED_SCHEMA_VERSION = "1.1"
 ALGORITHM_VERSION = "1.0"
 
 SMOOTH_SIGMA_PLANES = 1.0
@@ -113,6 +119,11 @@ class ZSupport:
     mask_sha256: str
     schema_version: str = SCHEMA_VERSION
     algorithm_version: str = ALGORITHM_VERSION
+    registration: Optional[dict] = None
+
+    def labels_at(self, labels, tp_name):
+        """Move the channel's reference labels into this raw detector frame."""
+        return raw_labels(labels, self.registration, tp_name)
 
     def select_tp(self, tp_name: str) -> ZSupportTimepoint:
         """Select one time point by exact name; positional guessing is forbidden."""
@@ -284,11 +295,11 @@ def _profiles_for_stack(labels, label_ids, stack):
 
     flat_labels = labels.ravel()
     background_mask = flat_labels == 0
-    counts = np.bincount(flat_labels.astype(np.int64, copy=False))
+    max_label = int(label_ids.max()) if label_ids.size else 0
+    counts = np.bincount(flat_labels.astype(np.int64, copy=False), minlength=max_label + 1)
     label_counts = counts[label_ids]
     profiles = np.empty((label_ids.size, nz), dtype=np.float64)
     backgrounds = np.empty(nz, dtype=np.float64)
-    max_label = int(label_ids.max()) if label_ids.size else 0
     for z in range(nz):
         plane = np.asarray(stack[z], dtype=np.float64).ravel()
         if np.any(background_mask):
@@ -297,7 +308,10 @@ def _profiles_for_stack(labels, label_ids, stack):
             backgrounds[z] = np.nan
         if label_ids.size:
             sums = np.bincount(flat_labels, weights=plane, minlength=max_label + 1)
-            profiles[:, z] = sums[label_ids] / label_counts
+            # Translating a mask may move a cell entirely out of view.
+            profiles[:, z] = np.divide(sums[label_ids], label_counts,
+                                       out=np.full(label_ids.size, np.nan),
+                                       where=label_counts > 0)
     profiles -= backgrounds[None, :]
     return profiles
 
@@ -306,6 +320,7 @@ def compute_z_support(
     labels_2d,
     timepoint_stacks: Iterable[Tuple[str, np.ndarray]],
     failure_policy="quarantine",
+    registration=None,
 ):
     """Compute effective z support for every label at every DAPI time point.
 
@@ -345,7 +360,10 @@ def compute_z_support(
             raise ValueError(
                 f"all DAPI stacks must have the same z depth {nz}; got shape {stack.shape}"
             )
-        profiles_by_tp.append(_profiles_for_stack(labels, label_ids, stack))
+        if registration is not None and tp_name not in registration:
+            raise ValueError(f"missing 488 registration for {tp_name}")
+        current = raw_labels(labels, registration, tp_name)
+        profiles_by_tp.append(_profiles_for_stack(current, label_ids, stack))
         names.append(tp_name)
     if not names:
         raise ValueError("at least one DAPI time point is required")
@@ -418,6 +436,8 @@ def compute_z_support(
         mask_shape_yx=tuple(int(v) for v in labels.shape),
         failure_policy=str(failure_policy),
         mask_sha256=_mask_hash(labels),
+        registration=registration,
+        schema_version=REGISTERED_SCHEMA_VERSION if registration is not None else SCHEMA_VERSION,
     )
     _validate_support(support, labels)
     return support
@@ -431,9 +451,10 @@ def _validate_support(
     expected_failure_policy: Optional[str] = None,
 ):
     labels = _validate_labels_2d(labels_2d)
-    if support.schema_version != SCHEMA_VERSION:
+    expected_schema = REGISTERED_SCHEMA_VERSION if support.registration is not None else SCHEMA_VERSION
+    if support.schema_version != expected_schema:
         raise ValueError(
-            f"unsupported z-support schema {support.schema_version!r}; expected {SCHEMA_VERSION!r}"
+            f"unsupported z-support schema {support.schema_version!r}; expected {expected_schema!r}"
         )
     if support.failure_policy not in FAILURE_POLICIES:
         raise ValueError(f"invalid z-support failure policy {support.failure_policy!r}")
@@ -450,6 +471,8 @@ def _validate_support(
         raise ValueError("z-support must contain non-empty time point names")
     if len(set(tp_names)) != len(tp_names):
         raise ValueError("z-support contains duplicate time point names")
+    if support.registration is not None:
+        validate_registration(support.registration, tp_names)
     if expected_tp_names is not None:
         expected = list(expected_tp_names)
         if len(set(expected)) != len(expected):
@@ -572,6 +595,8 @@ def save_z_support(
         "failure_policy": _unicode_array([support.failure_policy])[0],
         "mask_sha256": _unicode_array([support.mask_sha256], 64)[0],
     }
+    if support.registration is not None:
+        arrays["registration_488"] = np.asarray(json.dumps(support.registration, allow_nan=False))
     with npz_path.open("wb") as handle:
         np.savez_compressed(handle, **arrays)
 
@@ -611,6 +636,10 @@ def save_z_support(
         "fit_allowed_count": int(np.count_nonzero(support.fit_allowed)),
         "provenance": dict(provenance or {}),
     }
+    if support.registration is not None:
+        summary["registration_488"] = support.registration
+        summary["reference_tp"] = str(support.tp_names[0])
+        summary["shift_convention"] = "raw minus reference, detector pixels"
     with json_path.open("w", encoding="utf-8") as handle:
         json.dump(summary, handle, indent=2, sort_keys=True)
         handle.write("\n")
@@ -688,6 +717,8 @@ def load_z_support(
             mask_sha256=_load_scalar(npz, "mask_sha256", str),
             schema_version=_load_scalar(npz, "schema_version", str),
             algorithm_version=_load_scalar(npz, "algorithm_version", str),
+            registration=(json.loads(_load_scalar(npz, "registration_488", str))
+                          if "registration_488" in npz else None),
         )
     return _validate_support(
         support,

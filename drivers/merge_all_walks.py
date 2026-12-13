@@ -716,10 +716,14 @@ def main():
     eligible_mask = ((eligible['passes_movement'] == 1)
                      & (eligible['TraceSalvagedMultiSpot'] == 0))
     eligible_vals = walk_max_dev[eligible_mask].values
-    med_dev = float(np.median(eligible_vals))
-    mad_dev = float(np.median(np.abs(eligible_vals - med_dev)))
-    mad_sigma = 1.4826 * mad_dev
-    threshold = med_dev + _MAD_K * mad_sigma if mad_sigma > 0 else np.inf
+    # No eligible walks means no reference distribution for the diagnostic.
+    # Still write the full table and the header-only analysis set.
+    threshold = np.inf
+    if eligible_vals.size:
+        med_dev = float(np.median(eligible_vals))
+        mad_sigma = 1.4826 * float(np.median(np.abs(eligible_vals - med_dev)))
+        if mad_sigma > 0:
+            threshold = med_dev + _MAD_K * mad_sigma
     walk_outlier = (walk_max_dev > threshold).astype(int)
 
     mad_df = pd.DataFrame({
@@ -736,11 +740,14 @@ def main():
           f'walk median (nm)')
     print(f'  [MAD outlier] population={n_eligible} walks '
           f'(passes_movement & !MultiSpot)')
-    print(f'  [MAD outlier] median={med_dev:.1f} nm, '
-          f'MAD-sigma={mad_sigma:.1f} nm, '
-          f'threshold (k={_MAD_K})={threshold:.1f} nm')
-    print(f'  [MAD outlier] flagged={n_outlier}/{n_eligible} '
-          f'({100*n_outlier/n_eligible:.1f}%)')
+    if n_eligible:
+        print(f'  [MAD outlier] median={med_dev:.1f} nm, '
+              f'MAD-sigma={mad_sigma:.1f} nm, '
+              f'threshold (k={_MAD_K})={threshold:.1f} nm')
+        print(f'  [MAD outlier] flagged={n_outlier}/{n_eligible} '
+              f'({100*n_outlier/n_eligible:.1f}%)')
+    else:
+        print('  [MAD outlier] skipped because no walks qualify for the analysis set')
 
     # -- Write full file ------------------------------------------------------
     out = os.path.join(args.outdir, args.out_name)

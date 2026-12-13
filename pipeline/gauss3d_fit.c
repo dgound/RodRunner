@@ -95,9 +95,25 @@ static inline void jacobian_split(double z, double y, double x, const double *p,
     J[8] = 1.0;                              /* dF/dbg */
 }
 
-/* Refit with split-Gaussian in Z. Seeded from the symmetric fit result.
- * Overwrites z0 and sz in params_out if the split fit improves chi2. */
+static inline int center_label(const int *labels, int nz, int ny, int nx,
+                               double z, double y, double x);
+
+/* Both optimizers move all three coordinates. Also guard the four-decimal
+ * coordinate that the localizer writes, just below half-voxel boundaries. */
+static int reject_center(const int *labels, int cell_id, int strict_own,
+                         int nz, int ny, int nx, const double *p) {
+    int lv = center_label(labels, nz, ny, nx, p[1], p[2], p[3]);
+    if (lv != cell_id && (strict_own || lv > 0)) return 1;
+    int saved = center_label(labels, nz, ny, nx,
+                             nearbyint(p[1]*1e4)/1e4,
+                             nearbyint(p[2]*1e4)/1e4,
+                             nearbyint(p[3]*1e4)/1e4);
+    return saved > 0 && saved != cell_id;
+}
+
+/* Refit with split-Gaussian in Z, seeded from the symmetric fit. */
 static void refit_split_z(const double *data, const unsigned char *mask,
+                          const int *labels, int cell_id, int strict_own,
                           int nz, int ny, int nx, double *params_out) {
     /* Count masked pixels */
     int n = nz * ny * nx;
@@ -228,7 +244,8 @@ static void refit_split_z(const double *data, const unsigned char *mask,
                     chi2_new += r * r;
                 }
 
-        if (chi2_new < chi2) {
+        if (chi2_new < chi2 &&
+            !reject_center(labels, cell_id, strict_own, nz, ny, nx, p_new)) {
             memcpy(p, p_new, sizeof(p));
             lambda *= 0.1;
             if (fabs(chi2 - chi2_new) / (chi2 + 1e-30) < 1e-6) break;
@@ -529,16 +546,8 @@ int fit_gaussian_3d(const double *data, const unsigned char *mask,
         /* Targeted guard: forbid the centre from sitting inside a DIFFERENT
          * cell's mask (a neighbour-grab). Background pad (label 0) and the own
          * cell are allowed; this leaves legitimate peripheral loci untouched. */
-        int center_in_other = 0;
-        int center_not_owned = 0;
-        {
-            int lv = center_label(labels, nz, ny, nx,
-                                  p_new[1], p_new[2], p_new[3]);
-            if (lv > 0 && lv != cell_id) center_in_other = 1;
-            /* Strict mode: background (0) and off-crop (-1) are rejected too. */
-            if (lv != cell_id) center_not_owned = 1;
-        }
-        int center_rejected = center_in_other || (strict_own && center_not_owned);
+        int center_rejected = reject_center(labels, cell_id, strict_own,
+                                            nz, ny, nx, p_new);
 
         /* Trial chi2: masked voxels only, matching the main LM objective. */
         double chi2_new = 0;
@@ -583,7 +592,7 @@ int fit_gaussian_3d(const double *data, const unsigned char *mask,
     double sz_threshold = (double)nz / 3.0;
     int z_near_boundary = (p[1] < p[4]) || (p[1] > nz - 1 - p[4]);
     if (p[4] > sz_threshold || z_near_boundary)
-        refit_split_z(data, mask, nz, ny, nx, params_out);
+        refit_split_z(data, mask, labels, cell_id, strict_own, nz, ny, nx, params_out);
 
     /* Update p from (possibly improved) params_out for error estimation. */
     for (int i = 0; i < NPAR; i++)

@@ -1,6 +1,11 @@
 #!/usr/bin/env python
 """Drift correction for 640 localizations using 488 as fiducial reference.
 
+In field_registration mode the raw 488 tile displacements were measured
+before segmentation. Use them unchanged for XY, including at low-confidence
+timepoints. The fitted 488 positions supply Z drift and an independent XY
+residual check. In this mode n_fid_kept_x/y count agreeing tiles.
+
 Pipeline overview
 -----------------
 1. Load matched 488 (probe_1) and 640 (probe_0) localizations per WalkID
@@ -937,21 +942,24 @@ def _parse_args() -> argparse.Namespace:
                         f'real field silently drops every fiducial in the outer '
                         f'band and biases drift to one corner.')
     p.add_argument('--drift_xy_method',
-                   choices=('rod_registration', 'centroid'),
+                   choices=('rod_registration', 'centroid', 'field_registration'),
                    default='rod_registration',
                    help='XY drift estimation method. "rod_registration" (default) '
                         'uses per-cell phase correlation of 488 MIPs — lower '
                         'noise, no centroid bias. "centroid" uses the legacy '
-                        'Gaussian-centroid fiducial approach.')
+                        'Gaussian-centroid fiducial approach. "field_registration" '
+                        'uses the 488 shifts recorded with the segmentation masks.')
     p.add_argument('--raw_dir', type=str, default=None,
                    help='Path to raw data directory (Raw Images/ for dat). '
                         'Required when --drift_xy_method=rod_registration.')
     p.add_argument('--mask_path', type=str, default=None,
                    help='Path to cellpose masks_final.tif. '
-                        'Required when --drift_xy_method=rod_registration.')
+                        'Required for rod_registration and field_registration.')
     p.add_argument('--source_fmt', choices=('dat', 'tiff'), default='dat',
                    help='Raw data format (default: dat).')
     args = p.parse_args()
+    if args.drift_xy_method == 'field_registration' and not args.mask_path:
+        p.error('--mask_path is required with --drift_xy_method=field_registration')
     if args.drift_xy_method == 'rod_registration':
         if not args.raw_dir:
             p.error('--raw_dir is required with --drift_xy_method=rod_registration')
@@ -1022,9 +1030,22 @@ def main():
     print(f'Intersection of 488/640 TPs: {len(all_tps)}')
 
     # ---- XY drift estimation ----
+    use_field = args.drift_xy_method == 'field_registration'
     use_rod = args.drift_xy_method == 'rod_registration'
-
-    if use_rod:
+    if use_field:
+        import tifffile
+        from field_registration import MIN_TILES
+        from z_support_2p5d import load_z_support
+        mask_dir = os.path.dirname(args.mask_path)
+        support = load_z_support(
+            os.path.join(mask_dir, 'z_support_2p5d.npz'),
+            tifffile.imread(os.path.join(mask_dir, 'masks_2p5d_2d.tif')))
+        field = support.registration
+        if (field is None or next(iter(field)) != ref_tp or
+                set(field) != tps_488 or not tps_640 <= tps_488):
+            raise ValueError('Missing or incompatible 488 field registration for these localizations')
+        print('Using the same raw 488 translations as segmentation and localization.')
+    elif use_rod:
         from rod_drift import estimate_xy_drift
         print(f'\n[Rod registration] Estimating XY drift from 488 MIPs...')
         rod_xy, rod_stats, rod_ref = estimate_xy_drift(
@@ -1098,33 +1119,40 @@ def main():
         mad_k=MAD_K, min_kept=MIN_KEPT_ROIS, use_err_weights=USE_FIT_ERR_WEIGHTS)
 
     if use_rod:
-        # XY from rod registration, Z from centroid fiducials
         stable_xy = fiducials_initial
-        unstable_xy = set()
-        breakdown_xy = {'rod_registration': 0}
+        breakdown_xy = {args.drift_xy_method: 0}
+        per_roi_xy = per_roi_z
+        keep_xy = keep_z_mask
+    else:
+        # For field registration this pass only supplies the residual plots.
+        # Keep centroid-based QC independent of the image shift calculation.
+        purpose = 'Checking registration' if use_field else 'Estimating drift'
+        print(f'\n[Pass 2 / XY] {purpose} with {len(stable_xy)} XY-stable fiducials...')
+        drift_raw_xy, n_kept_xy, spread_xy, per_roi_xy, keep_xy = estimate_drift_pass(
+            pos_488, stable_xy, all_tps, ref_tp,
+            mad_k=MAD_K, min_kept=MIN_KEPT_ROIS, use_err_weights=USE_FIT_ERR_WEIGHTS)
+
+    if use_rod or use_field:
         drift_raw = {}
         n_kept = {}
         spread = {}
         for tp in all_tps:
-            dy, dx = rod_xy.get(tp, (0.0, 0.0))
-            # Phase correlation returns shift-to-align (negative of displacement).
-            # Centroid convention is displacement (pos[tp] - pos[ref]).
-            dy, dx = -dy, -dx
-            st = rod_stats.get(tp, {'n_kept': 0, 'mad_sigma_y': 0.0,
-                                    'mad_sigma_x': 0.0})
+            if use_field:
+                row = field[tp]
+                dy, dx = row['dy_px'], row['dx_px']
+                n = row['n_kept']
+                sy, sx = 1.4826 * row['mad_y_px'], 1.4826 * row['mad_x_px']
+            else:
+                # Rod registration returns shift-to-align, opposite to displacement.
+                dy, dx = rod_xy.get(tp, (0.0, 0.0))
+                dy, dx = -dy, -dx
+                st = rod_stats.get(tp, {})
+                n = st.get('n_kept', 0)
+                sy, sx = st.get('mad_sigma_y', 0.0), st.get('mad_sigma_x', 0.0)
             drift_raw[tp] = (drift_raw_z[tp][AXIS_Z], dy, dx)
-            n_kept[tp] = (n_kept_z[tp][AXIS_Z],
-                          st['n_kept'], st['n_kept'])
-            spread[tp] = (spread_z[tp][AXIS_Z],
-                          st['mad_sigma_y'], st['mad_sigma_x'])
-        per_roi_xy = per_roi_z
-        keep_xy = keep_z_mask
+            n_kept[tp] = (n_kept_z[tp][AXIS_Z], n, n)
+            spread[tp] = (spread_z[tp][AXIS_Z], sy, sx)
     else:
-        # XY from centroid fiducials
-        print(f'\n[Pass 2 / XY] Estimating drift with {len(stable_xy)} XY-stable fiducials...')
-        drift_raw_xy, n_kept_xy, spread_xy, per_roi_xy, keep_xy = estimate_drift_pass(
-            pos_488, stable_xy, all_tps, ref_tp,
-            mad_k=MAD_K, min_kept=MIN_KEPT_ROIS, use_err_weights=USE_FIT_ERR_WEIGHTS)
         drift_raw = {
             tp: (drift_raw_z[tp][AXIS_Z], drift_raw_xy[tp][AXIS_Y],
                  drift_raw_xy[tp][AXIS_X])
@@ -1156,12 +1184,20 @@ def main():
 
     # ---- Axis-specific smoothing ----
     print('\nAxis-specific smoothing:')
-    print(f'  X: raw robust + linear interp of low-conf/missing TPs')
-    print(f'  Y: raw robust + linear interp of low-conf/missing TPs')
+    if use_field:
+        # Registration already rejected unsupported shifts. Preserve QC flags
+        # but never replace an applied mask shift by an interpolated value.
+        print('  XY: measured 488 field shifts, no interpolation')
+        y_smooth = {tp: field[tp]['dy_px'] for tp in all_tps}
+        x_smooth = {tp: field[tp]['dx_px'] for tp in all_tps}
+        y_src = x_src = {tp: 'reference' if tp == ref_tp else 'field_registration'
+                         for tp in all_tps}
+    else:
+        print('  XY: raw robust + linear interp of low-conf/missing TPs')
+        y_smooth, y_src = smooth_xy_with_interp(all_tps, drift_raw, low_conf, ref_tp, axis_idx=AXIS_Y)
+        x_smooth, x_src = smooth_xy_with_interp(all_tps, drift_raw, low_conf, ref_tp, axis_idx=AXIS_X)
     print(f'  Z: degree-{Z_POLY_DEGREE} polynomial trend through valid TPs')
 
-    y_smooth, y_src = smooth_xy_with_interp(all_tps, drift_raw, low_conf, ref_tp, axis_idx=AXIS_Y)
-    x_smooth, x_src = smooth_xy_with_interp(all_tps, drift_raw, low_conf, ref_tp, axis_idx=AXIS_X)
     z_smooth, z_src, z_coeffs, z_poly_degree_effective = smooth_z_polynomial(
         all_tps, drift_raw, low_conf, ref_tp, degree=Z_POLY_DEGREE)
     # Reproducibility breadcrumb: Z polynomial coefficients (high-order first)
@@ -1246,7 +1282,7 @@ def main():
                 'drift_source_z': sz, 'drift_source_y': sy, 'drift_source_x': sx,
                 'tp_low_conf_z': int(lcz), 'tp_low_conf_y': int(lcy), 'tp_low_conf_x': int(lcx),
                 'n_fid_kept_z': nz, 'n_fid_kept_y': ny, 'n_fid_kept_x': nx,
-                **{c: row.get(c, '') for c in _own_cols},
+                **{c: row.get(c, '') for c in _own_cols + _usab_cols},
                 'sigma_z': row.get('sigma_z', ''), 'sigma_y': row.get('sigma_y', ''),
                 'sigma_x': row.get('sigma_x', ''),
                 'amplitude': row.get('amplitude', ''), 'background': row.get('background', ''),
@@ -1356,6 +1392,8 @@ def main():
     print(f'  Low-confidence TPs: X={len(low_x)}, Y={len(low_y)}, Z={len(low_z)}')
 
     summary_metrics = {
+        'xy_method': args.drift_xy_method,
+        'min_xy_tiles': MIN_TILES if use_field else None,
         # All-stable-ROI view (default labelling kept for backwards-compat in QC)
         'median_abs_x_nm': med_x_all, 'p95_abs_x_nm': p95_x_all,
         'median_abs_y_nm': med_y_all, 'p95_abs_y_nm': p95_y_all,
@@ -1805,23 +1843,32 @@ def make_drift_model_qc(all_tps, ref_tp, pos_488, stable_xy, stable_z,
         ax.set_ylabel(f'{name} drift (nm)')
         ax.legend(fontsize=8); ax.grid(True, alpha=0.3)
 
+    field_xy = summary_metrics.get('xy_method') == 'field_registration'
+    source = '488 image tiles' if field_xy else f'XY-stable pool, n={len(stable_xy)}'
     _plot_axis(axes[0, 0], 'X', dx_raw, dx_f, lc_x, 'red')
-    axes[0, 0].set_title(f'A. X drift — raw robust vs applied (XY-stable pool, n={len(stable_xy)})')
+    axes[0, 0].set_title(f'A. X drift — measured vs applied ({source})')
     _plot_axis(axes[0, 1], 'Y', dy_raw, dy_f, lc_y, 'blue')
-    axes[0, 1].set_title(f'A. Y drift — raw robust vs applied (XY-stable pool, n={len(stable_xy)})')
+    axes[0, 1].set_title(f'A. Y drift — measured vs applied ({source})')
     _plot_axis(axes[0, 2], 'Z', dz_raw, dz_f, lc_z, 'green')
     axes[0, 2].set_title(f'A. Z drift — raw robust vs applied (Z-stable pool, n={len(stable_z)}, poly{Z_POLY_DEGREE})')
 
     # ----- Row 2: retained counts, drift-estimate spread, decoupled fiducial distribution -----
     ax = axes[1, 0]
-    ax.plot(x_pos, nk_x, 'r-o', markersize=4, label=f'X (XY pool, |stable|={len(stable_xy)})')
-    ax.plot(x_pos, nk_y, 'b-o', markersize=4, label=f'Y (XY pool)')
+    if field_xy:
+        min_tiles = summary_metrics['min_xy_tiles']
+        ax.plot(x_pos, nk_x, 'b-o', markersize=4, label='XY agreeing tiles (of 9)')
+        ax.axhline(min_tiles, color='b', linestyle='--', alpha=.5,
+                   label=f'XY minimum ({min_tiles} tiles)')
+    else:
+        ax.plot(x_pos, nk_x, 'r-o', markersize=4, label=f'X (XY pool, |stable|={len(stable_xy)})')
+        ax.plot(x_pos, nk_y, 'b-o', markersize=4, label='Y (XY pool)')
     ax.plot(x_pos, nk_z, 'g-o', markersize=4, label=f'Z (Z pool, |stable|={len(stable_z)})')
     ax.axhline(MIN_KEPT_ROIS, color='k', linestyle='--', alpha=0.5,
-               label=f'min required ({MIN_KEPT_ROIS})')
+               label=('Z ' if field_xy else '') + f'min required ({MIN_KEPT_ROIS})')
     ax.set_xticks(x_pos); ax.set_xticklabels(tp_labels, rotation=45, fontsize=8)
-    ax.set_ylabel('Retained ROIs (after MAD)')
-    ax.set_title(f'A. # retained ROIs per TP (MAD k={MAD_K})')
+    ax.set_ylabel('Count' if field_xy else 'Retained ROIs (after MAD)')
+    ax.set_title('A. XY tiles and Z fiducials per TP' if field_xy
+                 else f'A. # retained ROIs per TP (MAD k={MAD_K})')
     ax.legend(fontsize=8); ax.grid(True, alpha=0.3)
 
     ax = axes[1, 1]
@@ -1830,7 +1877,8 @@ def make_drift_model_qc(all_tps, ref_tp, pos_488, stable_xy, stable_z,
     ax.plot(x_pos, sp_z, 'g-o', markersize=4, label='σ_Z')
     ax.set_xticks(x_pos); ax.set_xticklabels(tp_labels, rotation=45, fontsize=8)
     ax.set_ylabel('Drift-estimate MAD-σ (nm)')
-    ax.set_title('A. Per-TP drift-estimate uncertainty (retained ROI MAD-σ)')
+    ax.set_title('A. Spread across XY tiles and Z fiducials' if field_xy
+                 else 'A. Per-TP drift-estimate uncertainty (retained ROI MAD-σ)')
     ax.legend(fontsize=8); ax.grid(True, alpha=0.3)
 
     ax = axes[1, 2]
@@ -1978,8 +2026,10 @@ def make_drift_model_qc(all_tps, ref_tp, pos_488, stable_xy, stable_z,
     ax.legend(fontsize=8); ax.grid(True, alpha=0.3)
 
     m = summary_metrics
+    xy_description = ('XY from 488 tiles, fiducials for residual QC' if field_xy
+                      else 'X/Y raw+interp')
     fig.suptitle(
-        f'Drift Correction QC — decoupled XY/Z stability, axis-specific (X/Y raw+interp, Z poly{Z_POLY_DEGREE})\n'
+        f'Drift Correction QC — {xy_description}, Z poly{Z_POLY_DEGREE}\n'
         f'tp_coverage={tp_cov_min:.2f}  |  XY-stable={m["n_stable_xy"]} / Z-stable={m["n_stable_z"]} / sampled={m["n_sampled"]}  |  '
         f'[all] median |res| X={m["median_abs_x_nm"]:.1f}, Y={m["median_abs_y_nm"]:.1f}, Z={m["median_abs_z_nm"]:.1f} nm  |  '
         f'[retained] X={m["median_abs_x_nm_ret"]:.1f}, Y={m["median_abs_y_nm_ret"]:.1f}, Z={m["median_abs_z_nm_ret"]:.1f} nm',

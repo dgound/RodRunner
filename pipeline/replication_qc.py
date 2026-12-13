@@ -63,6 +63,7 @@ from scipy.ndimage import distance_transform_edt, find_objects
 from scipy.optimize import least_squares  # kept as a fallback only
 
 import dat_io
+from field_registration import expand_labels_xy
 try:
     from .z_support_2p5d import load_z_support, materialize_labels
 except ImportError:  # direct execution / legacy tests with pipeline on sys.path
@@ -388,11 +389,14 @@ def _bic(sse, n, k):
 # --------------------------------------------------------------------------
 # Crop + mask helpers (mirror localize_probe0.py's bounding-box policy)
 # --------------------------------------------------------------------------
-def compute_bboxes(masks, pad_xy, pad_z):
+def compute_bboxes(masks, pad_xy, pad_z, n_cells=None):
     """Return (n_cells, 6) int32 array of [z0, z1, y0, y1, x0, x1] inclusive."""
     nz, ny, nx = masks.shape
-    n_cells = int(masks.max())
-    slices = find_objects(masks)
+    if n_cells is None:
+        n_cells = int(masks.max())
+    # A shifted field may lose the last label. The C batch still indexes
+    # all original cells, excluding the inactive-ownership sentinel.
+    slices = find_objects(masks, max_label=n_cells)
     bboxes = np.zeros((n_cells, 6), dtype=np.int32)
     for i, sl in enumerate(slices):
         if sl is None:
@@ -1198,15 +1202,12 @@ def run(args):
             chrom_provenance)
 
     _dil_px = getattr(args, 'mask_dilation_xy_px', 0)
-    if _dil_px > 0:
-        from scipy.ndimage import maximum_filter as _mf
-        _k = 2 * _dil_px + 1
-        masks = _mf(masks, footprint=np.ones((1, _k, _k), dtype=bool)
-                               ).astype(np.int32, copy=False)
-        masks = np.ascontiguousarray(masks)
-        print(f'Mask dilation: {_dil_px} px XY (kernel {_k}x{_k}), in memory only')
+    if _dil_px:
+        if args.segmentation_mode != '2p5d-zgated':
+            masks = expand_labels_xy(masks, _dil_px)
+        print(f'Mask dilation: {_dil_px} px XY, nearest label')
 
-    bboxes = compute_bboxes(masks, args.pad_xy, args.pad_z)
+    bboxes = compute_bboxes(masks, args.pad_xy, args.pad_z, n_cells)
 
     z_support = None
     labels_2d = None
@@ -1267,10 +1268,7 @@ def run(args):
                 .astype(np.int32, copy=False))
             print('  registered the authoritative 2D ownership map into the '
                   '640 grid')
-        if _dil_px > 0:
-            from scipy.ndimage import maximum_filter as _mf2d
-            labels_2d = _mf2d(labels_2d, size=2 * _dil_px + 1
-                              ).astype(np.int32, copy=False)
+        labels_2d = expand_labels_xy(labels_2d, _dil_px)
 
     # Robust per-Location mask-size baseline. Used by the strict
     # merged_mask_suspect rule: a cell whose 3D voxel count is far above
@@ -1393,15 +1391,16 @@ def run(args):
                 raise ValueError(
                     f'z-support label order mismatch at {tp_name}: '
                     f'{gate_tp["label_ids"].tolist()}')
+            tp_labels = z_support.labels_at(labels_2d, tp_name)
             effective_masks = materialize_labels(
-                labels_2d, nz, gate_tp['z_min'], gate_tp['z_max'],
+                tp_labels, nz, gate_tp['z_min'], gate_tp['z_max'],
                 fit_allowed=gate_tp['fit_allowed'],
                 label_ids=gate_tp['label_ids'])
             effective_masks = _protect_inactive_xy_ownership(
-                effective_masks, labels_2d, n_cells)
+                effective_masks, tp_labels, n_cells)
             tp_masks = np.ascontiguousarray(effective_masks, dtype=np.int32)
             tp_bboxes = np.ascontiguousarray(
-                compute_bboxes(tp_masks, args.pad_xy, 0), dtype=np.int32)
+                compute_bboxes(tp_masks, args.pad_xy, 0, n_cells), dtype=np.int32)
             tp_label_counts = np.bincount(
                 tp_masks.ravel(), minlength=n_cells + 2)[:n_cells + 1]
         else:

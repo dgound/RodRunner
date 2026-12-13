@@ -40,6 +40,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
 PIPELINE_DIR = REPO_ROOT / 'pipeline'
+# Keep pipeline.* importable when this entry point shadows the stage directory.
+__path__ = [str(PIPELINE_DIR)]
 DRIVERS_DIR = REPO_ROOT / 'drivers'
 
 
@@ -132,9 +134,11 @@ def parse_args(argv=None):
 
     drift = p.add_argument_group('drift correction')
     drift.add_argument('--drift-xy-method',
-                       choices=('rod_registration', 'centroid'),
+                       choices=('rod_registration', 'centroid', 'field_registration'),
                        default='rod_registration',
-                       help='XY drift estimation method (default: rod_registration)')
+                       help='field_registration uses raw 488 to move the masks before '
+                            'fitting and correct coordinates afterwards (2p5d-zgated). '
+                            'Default: rod_registration')
 
     mov = p.add_argument_group('movement QC')
     mov.add_argument('--movement-policy',
@@ -158,7 +162,10 @@ def parse_args(argv=None):
                        help='Dataset identity for merge outputs '
                             '(default: output directory name)')
 
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.drift_xy_method == 'field_registration' and args.segmentation != '2p5d-zgated':
+        p.error('field_registration requires --segmentation 2p5d-zgated')
+    return args
 
 
 _GEOM_DEFAULTS = dict(xy_pixel_nm=103.28, z_step_nm=100.0, fov_size=1866)
@@ -288,6 +295,7 @@ def process_location(loc, args, work, env):
     excl_args = (['--exclude_tp'] + [str(t) for t in args.exclude_tp]
                  if args.exclude_tp else [])
 
+    field_registration = args.drift_xy_method == 'field_registration'
     # --- 1. Segmentation ---
     if not args.skip_segmentation:
         run_step('1. Segmentation', [
@@ -299,9 +307,15 @@ def process_location(loc, args, work, env):
             '--stitch_threshold', '0.5',
             '--min_z_extent', '0',
             '--diameter', str(args.diameter),
-        ] + src_args, env)
+        ] + (['--field-registration'] if field_registration else []) + src_args, env)
     else:
         _link_masks(work, args, loc.replace(' ', '_'))
+        if seg == '2p5d-zgated':
+            import numpy as np
+            with np.load(Path(mask).with_name('z_support_2p5d.npz'), allow_pickle=False) as z:
+                if ('registration_488' in z) != field_registration:
+                    raise ValueError('Mask registration differs from the requested drift '
+                                     'method. Regenerate masks without --skip-segmentation.')
         print('### 1. Segmentation SKIPPED ###')
 
     # --- 2. Clump split (stitched mode only) ---
@@ -564,6 +578,7 @@ def main(argv=None):
     print(f'RodRunner | source={args.source} '
           f'| segmentation={args.segmentation}')
     print(f'input  = {args.input}')
+    print(f'XY drift method = {args.drift_xy_method}')
     print(f'output = {output_dir}')
     print(f'geometry: {args.xy_pixel_nm} nm/px, z_step={args.z_step_nm} nm, '
           f'fov={args.fov_size} px, sigma_z_max={args.sigma_z_max}'

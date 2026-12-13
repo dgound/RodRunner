@@ -155,12 +155,8 @@ def classify_center(effective_labels: np.ndarray, walk_id: int,
     and the rounding rule matches the C constraint exactly (see
     :func:`nearest_voxel`).
 
-    Call this on the FITTED value, not on a value round-tripped through a CSV.  A
-    constrained refit converges against its owned label's boundary, so the
-    localizer's 4-decimal output can land on the half-voxel tie and re-round into
-    the neighbouring voxel.  The verdict computed here is recorded in the
-    per-attempt status table and that record is authoritative; recomputing it
-    from the written coordinate can disagree by one voxel at a boundary.
+    The verdict uses the four-decimal output precision so a CSV round trip
+    preserves the nearest voxel, including at half-voxel ties.
     """
     labels = np.asarray(effective_labels)
     if labels.ndim != 3:
@@ -604,9 +600,8 @@ def tp_index(tp_name: str) -> int:
 def walk_completeness(rows, tp_start: int, tp_end: int, excluded=()) -> list[dict]:
     """Aggregate per-attempt ownership rows into walk-level completeness.
 
-    ``rows`` is any iterable of mappings with ``tp``, ``WalkID`` and
-    ``center_ownership_pass`` -- i.e. the per-attempt status table the localizer
-    already writes, so no new reduced CSV is needed upstream.
+    Rows carry ``tp``, ``WalkID`` and the exact ``CenterOwnershipValid``
+    verdict. Older ledgers use ``center_ownership_pass`` alone.
 
     A walk is ``CenterOwnershipComplete`` when EVERY acquisition in the inclusive
     ``[tp_start, tp_end]`` interval has a centre that passed ownership.  A locus
@@ -638,8 +633,9 @@ def walk_completeness(rows, tp_start: int, tp_end: int, excluded=()) -> list[dic
             continue
         walk = int(row["WalkID"])
         attempted.setdefault(walk, set()).add(index)
-        flag = str(row.get("center_ownership_pass", "") or "0")
-        if flag not in ("", "0"):
+        # New ledgers also carry a more permissive usability verdict in
+        # center_ownership_pass. Match the exact-ownership merge summary.
+        if is_valid_flag(row.get("CenterOwnershipValid", row.get("center_ownership_pass"))):
             passed.setdefault(walk, set()).add(index)
 
     # Guard against the silent-empty failure mode. A parser that rejects the

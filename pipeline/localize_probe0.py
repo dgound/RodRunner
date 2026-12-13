@@ -9,6 +9,7 @@ import csv
 import ctypes
 from scipy.ndimage import find_objects
 from z_support_2p5d import load_z_support, materialize_labels
+from field_registration import expand_labels_xy
 import center_ownership as _own
 import chromatic_registration as _chrom
 
@@ -296,14 +297,10 @@ else:
 _chrom.write_provenance(_chrom_prov_path, _chrom_provenance)
 
 # --- XY mask dilation (in memory only) ------------------------------------
-if _args.mask_dilation_xy_px > 0:
-    from scipy.ndimage import maximum_filter
-    _dil = _args.mask_dilation_xy_px
-    _k = 2 * _dil + 1
-    _footprint = np.ones((1, _k, _k), dtype=bool)
-    masks = maximum_filter(masks, footprint=_footprint).astype(np.int32, copy=False)
-    masks = np.ascontiguousarray(masks)
-    print(f'Mask dilation: {_dil} px XY (kernel {_k}x{_k}), in memory only')
+if _args.mask_dilation_xy_px:
+    if _args.segmentation_mode != '2p5d-zgated':
+        masks = expand_labels_xy(masks, _args.mask_dilation_xy_px)
+    print(f'Mask dilation: {_args.mask_dilation_xy_px} px XY, nearest label')
 
 tp_names = dat_io.timepoint_names(src_dir, 0, _args.source)
 n_tp = len(tp_names)
@@ -347,10 +344,7 @@ if _args.segmentation_mode == '2p5d-zgated':
             labels_2d, _chrom_calib, _TGT_NM, _REF_NM
         ).astype(np.int32, copy=False)
         print(f'  registered the authoritative 2D ownership map into the {_TGT_NM} grid')
-    if _args.mask_dilation_xy_px > 0:
-        from scipy.ndimage import maximum_filter as _mf2d
-        _k2d = 2 * _args.mask_dilation_xy_px + 1
-        labels_2d = _mf2d(labels_2d, size=_k2d).astype(np.int32, copy=False)
+    labels_2d = expand_labels_xy(labels_2d, _args.mask_dilation_xy_px)
 
 # --- Bounding boxes ---
 print('Computing bounding boxes...')
@@ -473,7 +467,7 @@ with open(out_csv, 'w', newline='') as csvfile:
         if z_support is not None:
             gate = z_support.select_tp(tp_name)
             fit_masks = materialize_labels(
-                labels_2d, nz, gate.z_min, gate.z_max,
+                z_support.labels_at(labels_2d, tp_name), nz, gate.z_min, gate.z_max,
                 fit_allowed=gate.fit_allowed,
                 label_ids=gate.label_ids,
             ).astype(np.int32, copy=False)
@@ -651,7 +645,7 @@ with open(out_csv, 'w', newline='') as csvfile:
                 'center_refit_attempted': refit_attempted[c],
                 'center_refit_success': refit_success[c],
                 'center_ownership_final': final[c],
-                'center_ownership_pass': passed[c],
+                'center_ownership_pass': int(passed[c]),
                 'unevaluable_reason': unevaluable_reason[c] if not written else '',
             }
             if success[c] == 0:
