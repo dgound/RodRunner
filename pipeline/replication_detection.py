@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Biological-order replication classification from per-locus two-spot calls.
 
-The image-level detector reports whether sister copies of one genomic locus are
-spatially resolved as two spots. This module aggregates those observations into
-an operational cell state. A two-spot call is evidence of sister-locus
-separation; it is not a direct measurement of DNA synthesis.
+The image-level detector reports spatially resolved spots. Their identity
+and the biological replication state remain inferences. An unresolved
+locus cannot establish a single-copy boundary or extend a replication front.
 """
 
 from __future__ import annotations

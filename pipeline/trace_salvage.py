@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Audited trace-based resolution of isolated two-component loci.
+"""Trace-based resolution of isolated and adjacent two-component loci.
 
 The resolver is deliberately downstream of drift correction and never changes
 the image-model call.  When Ori is confidently single, an isolated non-endpoint
 two-component locus may contribute one component to a *derived* trace if that
 component connects its two single-locus neighbours substantially better than
 the alternative.  Component choice uses XY only; the chosen component's full
-drift-corrected XYZ coordinate is written to a separate output.
+drift-corrected XYZ coordinate is written to a separate output. With mask-aware
+v2 evidence a pair of adjacent doublets can be resolved together, with the same
+confidence tests on the entire path between two confident single anchors.
 
 Calibration is dataset-level and leave-one-location-out.  For each target
 location, the maximum accepted neighbour-link distance is the configured
@@ -86,6 +88,12 @@ class TraceSalvageConfig:
     clean_link_quantile: float = 0.95
     winner_ratio: float = 0.80
     salvage_policy: str = _own.SALVAGE_CALIBRATED_LOO
+    legacy_v2_checks: bool = False
+    single_evidence_policy: str | None = None
+
+    @property
+    def mask_aware(self) -> bool:
+        return self.evidence_schema == "v2" and not self.legacy_v2_checks
 
 
 @dataclass(frozen=True)
@@ -256,13 +264,25 @@ def load_config(path: os.PathLike[str] | str) -> TraceSalvageConfig:
         ))
     if not locations:
         raise TraceSalvageError("config locations must not be empty")
+    legacy = raw.get("legacy_v2_checks", False)
+    if not isinstance(legacy, bool):
+        raise TraceSalvageError("legacy_v2_checks must be boolean")
+    single_policy = raw.get("single_evidence_policy")
+    if evidence_schema == "v2" and not legacy:
+        if single_policy is None and Path(locations[0].evidence_csv).is_file():
+            with open(locations[0].evidence_csv, newline="", encoding="utf-8-sig") as handle:
+                if "single_evidence_policy" in next(csv.reader(handle), []):
+                    single_policy = _rstatus.SINGLE_EVIDENCE_POLICY
+        if single_policy not in (None, "supported_m1_v1", _rstatus.SINGLE_EVIDENCE_POLICY):
+            raise TraceSalvageError("unknown single_evidence_policy")
     return TraceSalvageConfig(
         dataset=dataset, evidence_schema=evidence_schema,
         chromosome_order=order, ori_tp=ori_tp, ter_tp=ter_tp,
         xy_pixel_nm=xy_pixel_nm, z_step_nm=z_step_nm,
         locations=tuple(locations), min_calibration_links=min_links,
         clean_link_quantile=quantile, winner_ratio=winner_ratio,
-        salvage_policy=salvage_pol)
+        salvage_policy=salvage_pol, legacy_v2_checks=legacy,
+        single_evidence_policy=single_policy)
 
 
 def _config_contract(config: TraceSalvageConfig) -> dict[str, Any]:
@@ -280,6 +300,10 @@ def _config_contract(config: TraceSalvageConfig) -> dict[str, Any]:
             "min_calibration_links": config.min_calibration_links,
             "clean_link_quantile": config.clean_link_quantile,
             "winner_ratio": config.winner_ratio,
+            **({"replication_checks": "mask-aware-v2"} if config.mask_aware else {}),
+            **({"single_evidence_policy": config.single_evidence_policy}
+               if config.mask_aware and config.single_evidence_policy == _rstatus.SINGLE_EVIDENCE_POLICY
+               else {}),
             "salvage_policy": config.salvage_policy,
         },
     }
@@ -357,15 +381,15 @@ def _verify_evidence_schema(header: Sequence[str], schema: str, path) -> None:
             f"columns are absent: {missing}")
 
 
-def _normalize_evidence(row: Mapping[str, Any], schema: str) -> _Evidence:
+def _normalize_evidence(row: Mapping[str, Any], schema: str, *,
+                        legacy_v2_checks: bool = False) -> _Evidence:
     if schema == "v2":
         call = _binary(row.get("replication_confirmed"),
                        "replication_confirmed")
         status = str(row.get("status", "")).strip()
-        # This deliberately matches the strict smoke-test definition.  A
-        # generic not_suspect row is not silently promoted to a confident
-        # single-locus observation.
-        single = (not call and status == "tested_not_confirmed")
+        # A failed doublet gate or q-value cannot anchor either adjacent locus.
+        single = not call and (status == _rstatus.SUPPORTED_SINGLE or
+                               (legacy_v2_checks and status == "tested_not_confirmed"))
         return _Evidence(call, call or single, single, status,
                          _components(row, "m2"))
     call = _binary(row.get("ResolvedLateralTwoComponentPrimary"),
@@ -606,11 +630,18 @@ def _load_inputs(config: TraceSalvageConfig) -> tuple[
         _evidence_header, rows = _read_csv(item.evidence_csv)
         _verify_evidence_schema(_evidence_header, config.evidence_schema,
                                 item.evidence_csv)
+        if config.evidence_schema == "v2":
+            current = config.mask_aware and config.single_evidence_policy == _rstatus.SINGLE_EVIDENCE_POLICY
+            if current != ("single_evidence_policy" in _evidence_header) or (
+                    current and any(row["single_evidence_policy"] != config.single_evidence_policy
+                                    for row in rows)):
+                raise TraceSalvageError(f"{item.evidence_csv}: single evidence policy mismatch")
         for number, row in enumerate(rows, start=2):
             key = _row_key(row, item.location, item.evidence_csv, number)
             if key in evidence:
                 raise TraceSalvageError(f"duplicate evidence key {key!r}")
-            evidence[key] = _normalize_evidence(row, config.evidence_schema)
+            evidence[key] = _normalize_evidence(
+                row, config.evidence_schema, legacy_v2_checks=config.legacy_v2_checks)
         _, rows = _read_csv(item.coordinates_csv)
         for number, row in enumerate(rows, start=2):
             key = _row_key(row, item.location, item.coordinates_csv, number)
@@ -707,23 +738,16 @@ OWNERSHIP_CENSORED_STATUS = _rstatus.OWNERSHIP_UNEVALUABLE_STATUS
 def _censor_unowned_evidence(
         evidence: dict[tuple[str, int, str], _Evidence],
         ownership_loci: Mapping[tuple[str, int, str], bool],
+        *, preserve_doublets: bool = True,
 ) -> dict[tuple[str, int, str], _Evidence]:
-    """Replace the evidence at every ownership-invalid locus with unevaluable.
-
-    Under the usability-aware path, ``ownership_loci`` carries the USABILITY
-    verdict (``CenterOwnershipUsable``); under legacy it carries the exact
-    verdict (``CenterOwnershipValid``). The censor itself is unchanged: a
-    non-usable locus is censored exactly like a non-valid one.
-
-    Loci absent from ``ownership_loci`` are untouched, so a dataset with no
-    ownership schema behaves exactly as before.  Only loci that ALREADY have an
-    evidence row are censored.
-    """
+    """Censor unusable one-spot anchors, keeping independent M2 calls unresolved."""
     if not ownership_loci:
         return evidence
     censored = dict(evidence)
     for key, valid in ownership_loci.items():
         if valid or key not in censored:
+            continue
+        if preserve_doublets and censored[key].call:
             continue
         censored[key] = _Evidence(
             False, False, False, OWNERSHIP_CENSORED_STATUS, None)
@@ -737,6 +761,23 @@ def _xy_distance(a: _Coordinate | tuple[float, float, float],
     by, bx = ((b.y_nm, b.x_nm) if isinstance(b, _Coordinate)
               else (b[1], b[2]))
     return math.hypot(ay - by, ax - bx)
+
+
+def _path_rejection(config, best, runner, links, threshold):
+    """Use the same minimum advantage and link limit for all path lengths."""
+    simple = config.salvage_policy == _own.SALVAGE_SIMPLE_NEIGHBOR
+    if not simple and (threshold is None or not math.isfinite(threshold) or threshold < 0):
+        return "calibration_unavailable"
+    if not (math.isfinite(best) and math.isfinite(runner)):
+        return "nonfinite_path_metric"
+    if best == runner:
+        return "exact_tie" if simple else "winner_not_clear"
+    if not simple:
+        if best > config.winner_ratio * runner:
+            return "winner_not_clear"
+        if max(links) > threshold:
+            return "winning_link_exceeds_calibration"
+    return None
 
 
 def _linear_quantile(values: Sequence[float], probability: float) -> float:
@@ -767,12 +808,11 @@ def _walk_keys(evidence: Mapping[tuple[str, int, str], _Evidence],
 
 def fit_policy(config: TraceSalvageConfig) -> dict[str, Any]:
     """Fit leave-one-location-out clean-link cutoffs for a dataset."""
-    # Calibration deliberately ignores the ownership tables: it is fitted from
-    # clean walks, and a walk with an ownership-invalid locus is not clean, so it
-    # is already excluded by the confident-single requirement below.
+    # Only walks with usable single anchors at every locus can train the cutoff.
     (evidence, coordinates, summaries, _, input_hashes,
      _own_walks, ownership_loci, _own_sources) = _load_inputs(config)
-    evidence = _censor_unowned_evidence(evidence, ownership_loci)
+    evidence = _censor_unowned_evidence(
+        evidence, ownership_loci, preserve_doublets=config.mask_aware)
     links_by_location: dict[str, list[tuple[str, float]]] = defaultdict(list)
     clean_walks = Counter()
     order = config.chromosome_order
@@ -817,7 +857,9 @@ def fit_policy(config: TraceSalvageConfig) -> dict[str, Any]:
         "schema_version": POLICY_SCHEMA_VERSION,
         **contract,
         "single_locus_definition": {
-            "v2": "replication_confirmed == 0 and status == tested_not_confirmed",
+            "v2": ("replication_confirmed == 0 and status == supported_single"
+                   if config.mask_aware else
+                   "replication_confirmed == 0 and status == tested_not_confirmed"),
             "v3": "v3_locus_evaluable == 1 and ResolvedLateralTwoComponentPrimary == 0",
         }[config.evidence_schema],
         "clean_walk_definition": (
@@ -837,7 +879,11 @@ def fit_policy(config: TraceSalvageConfig) -> dict[str, Any]:
             "selected_output": "full drift-corrected XYZ of winning component",
             "never_salvage": [config.ori_tp, config.ter_tp],
             "requires_ori_confident_single": True,
-            "requires_isolated_doublet": True,
+            "requires_isolated_doublet": False,
+            "adjacent_pair": (
+                "two confident outer singles, unique best of four XY paths, "
+                "same winner and link tests as for isolated calls on all three links"
+                if config.mask_aware else "minimum total XY path"),
         },
         "input_paths": input_hashes,
         "interpretation": (
@@ -1593,7 +1639,8 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
     _validate_policy(config, policy)
     (evidence, coordinates, summaries, summary_fields, input_hashes,
      ownership_walks, ownership_loci, ownership_sources) = _load_inputs(config)
-    evidence = _censor_unowned_evidence(evidence, ownership_loci)
+    evidence = _censor_unowned_evidence(
+        evidence, ownership_loci, preserve_doublets=config.mask_aware)
     calibrations = policy["calibration"]["locations"]
     order = config.chromosome_order
     index_by_tp = {tp: index for index, tp in enumerate(order)}
@@ -1642,7 +1689,9 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
 
             if call:
                 index = index_by_tp[tp]
-                if tp in {config.ori_tp, config.ter_tp}:
+                if ownership_loci.get((location, walk_id, tp)) is False:
+                    reason = "unusable_one_spot_center"
+                elif tp in {config.ori_tp, config.ter_tp}:
                     reason = "endpoint_never_salvaged"
                 elif not ori_single:
                     reason = "ori_not_confident_single"
@@ -1677,50 +1726,23 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
                             metrics["c2_next"] = _xy_distance(c2, next_coord)
                             metrics["c1_path"] = metrics["c1_prev"] + metrics["c1_next"]
                             metrics["c2_path"] = metrics["c2_prev"] + metrics["c2_next"]
-                            if not (math.isfinite(metrics["c1_path"])
-                                    and math.isfinite(metrics["c2_path"])):
-                                reason = "nonfinite_path_metric"
-                            elif _simple and metrics["c1_path"] == metrics["c2_path"]:
-                                reason = "exact_tie"
-                            elif metrics["c1_path"] == metrics["c2_path"]:
-                                reason = "winner_not_clear"
+                            selected = 1 if metrics["c1_path"] <= metrics["c2_path"] else 2
+                            winner = c1 if selected == 1 else c2
+                            best = metrics["best"] = metrics[f"c{selected}_path"]
+                            runner = metrics["runner"] = metrics[f"c{3-selected}_path"]
+                            metrics["win_prev"] = metrics[f"c{selected}_prev"]
+                            metrics["win_next"] = metrics[f"c{selected}_next"]
+                            metrics["ratio"] = best / runner if runner > 0 else None
+                            rejection = _path_rejection(
+                                config, best, runner,
+                                (metrics["win_prev"], metrics["win_next"]), threshold)
+                            if rejection:
+                                reason = rejection
                             else:
-                                if metrics["c1_path"] < metrics["c2_path"]:
-                                    selected, winner = 1, c1
-                                    metrics["best"], metrics["runner"] = (
-                                        metrics["c1_path"], metrics["c2_path"])
-                                    metrics["win_prev"], metrics["win_next"] = (
-                                        metrics["c1_prev"], metrics["c1_next"])
-                                else:
-                                    selected, winner = 2, c2
-                                    metrics["best"], metrics["runner"] = (
-                                        metrics["c2_path"], metrics["c1_path"])
-                                    metrics["win_prev"], metrics["win_next"] = (
-                                        metrics["c2_prev"], metrics["c2_next"])
-                                runner = metrics["runner"]
-                                metrics["ratio"] = (
-                                    metrics["best"] / runner
-                                    if runner and runner > 0
-                                    else math.inf)
-                                if _simple:
-                                    accepted = True
-                                    reason = "salvaged"
-                                    trace_xyz = winner
-                                    trace_source = (
-                                        f"m2_component_{selected}_drift_corrected")
-                                else:
-                                    if metrics["best"] > config.winner_ratio * runner:
-                                        reason = "winner_not_clear"
-                                    elif (metrics["win_prev"] > threshold
-                                          or metrics["win_next"] > threshold):
-                                        reason = "winning_link_exceeds_calibration"
-                                    else:
-                                        accepted = True
-                                        reason = "salvaged"
-                                        trace_xyz = winner
-                                        trace_source = (
-                                            f"m2_component_{selected}"
-                                            "_drift_corrected")
+                                accepted = True
+                                reason = "salvaged"
+                                trace_xyz = winner
+                                trace_source = f"m2_component_{selected}_drift_corrected"
             elif ev and ev.confident_single and coord is not None:
                 trace_xyz = (coord.z_nm, coord.y_nm, coord.x_nm)
                 trace_source = "raw_confident_single_drift_corrected"
@@ -1800,6 +1822,9 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
                         and pw_n1["RawTwoComponentCall"] and not pw_n1["TraceSalvaged"]):
                     continue
                 tp_n, tp_n1 = order[i], order[i + 1]
+                if any(ownership_loci.get((location, walk_id, tp)) is False
+                       for tp in (tp_n, tp_n1)):
+                    continue
                 if tp_n in {config.ori_tp, config.ter_tp}:
                     continue
                 if tp_n1 in {config.ori_tp, config.ter_tp}:
@@ -1829,19 +1854,39 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
                 n_c2 = _component_nm(ev_n.components_px[1], coord_n, config)
                 n1_c1 = _component_nm(ev_n1.components_px[0], coord_n1, config)
                 n1_c2 = _component_nm(ev_n1.components_px[1], coord_n1, config)
-                best_path = math.inf
-                best_pair = None
+                paths = []
                 for sel_n, comp_n in ((1, n_c1), (2, n_c2)):
                     for sel_n1, comp_n1 in ((1, n1_c1), (2, n1_c2)):
-                        path = (_xy_distance(prev_coord, comp_n)
-                                + _xy_distance(comp_n, comp_n1)
-                                + _xy_distance(comp_n1, next_coord))
-                        if path < best_path:
-                            best_path = path
-                            best_pair = (sel_n, comp_n, sel_n1, comp_n1)
-                if best_pair is None or not math.isfinite(best_path):
+                        links = (_xy_distance(prev_coord, comp_n),
+                                 _xy_distance(comp_n, comp_n1),
+                                 _xy_distance(comp_n1, next_coord))
+                        paths.append((sum(links), links, sel_n, comp_n, sel_n1, comp_n1))
+                paths.sort(key=lambda p: p[0])
+                best_path, links, sel_n, winner_n, sel_n1, winner_n1 = paths[0]
+                runner = paths[1][0]
+                if config.mask_aware:
+                    rejection = _path_rejection(
+                        config, best_path, runner, links,
+                        threshold if cal_status == "calibrated" else None)
+                    if not all(math.isfinite(path[0]) for path in paths):
+                        rejection = "nonfinite_path_metric"
+                    reason = f"pair_{rejection or 'salvaged'}"
+                    for k in (i, i + 1):
+                        per_walk[k].update(StructurallyEligible=1, TraceSalvageReason=reason)
+                        locus_rows[walk_row_offset + k]["TraceSalvageReason"] = reason
+                        audit_rows[walk_row_offset + k].update({
+                            "StructurallyEligible": 1,
+                            "TraceSalvageReason": reason,
+                            "BestPathXYNm": _fmt(best_path),
+                            "RunnerUpPathXYNm": _fmt(runner),
+                            "BestToRunnerRatio": _fmt(best_path / runner if runner else None),
+                            "WinningPrevLinkXYNm": _fmt(links[k-i]),
+                            "WinningNextLinkXYNm": _fmt(links[k-i+1]),
+                        })
+                    if rejection:
+                        continue
+                if not math.isfinite(best_path):
                     continue
-                sel_n, winner_n, sel_n1, winner_n1 = best_pair
                 for j, tp, sel, winner in (
                     (i, tp_n, sel_n, winner_n),
                     (i + 1, tp_n1, sel_n1, winner_n1),
@@ -2048,8 +2093,10 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
             "sources": dict(sorted(ownership_sources.items())),
             "enforced": bool(ownership_walks),
             "locus_universe": list(config.chromosome_order),
-            "censored_loci": sum(1 for valid in ownership_loci.values()
-                                 if not valid),
+            "censored_loci": sum(
+                1 for key, valid in ownership_loci.items()
+                if not valid and not (config.mask_aware and key in evidence
+                                      and evidence[key].call)),
             "ownership_complete_walks": sum(
                 1 for row in output_walk_rows
                 if str(row.get("CenterOwnershipComplete", "")).strip() == "1"),
@@ -2059,8 +2106,9 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
                                "")).strip() == "1"),
             "salvage_policy": config.salvage_policy,
             "rule": (
-                "a non-usable locus is censored to unevaluable; "
-                "TraceSalvagedSingleSpotComplete requires "
+                ("unusable anchors are censored, confirmed doublets remain unresolved. "
+                 if config.mask_aware else "a non-usable locus is censored to unevaluable. ")
+                + "TraceSalvagedSingleSpotComplete requires "
                 "CenterOwnershipUsableComplete (or CenterOwnershipComplete "
                 "for legacy data)"),
         },

@@ -35,6 +35,7 @@ by ``pipeline.py``). Without it, ``TraceSalvagedMultiSpot`` mirrors
 Row unit is (walk, timepoint), matching the source CSVs.
 """
 import argparse
+import csv
 import json
 import os
 import pathlib
@@ -51,6 +52,7 @@ for _p in (_REPO_ROOT, _PIPELINE_DIR):
         sys.path.insert(0, _p)
 
 import center_ownership as _own
+from replication_status import SINGLE_EVIDENCE_POLICY
 from replicating_complex_ids import annotate_dataframe_complex_ids
 
 BASE_DEFAULT = "/mnt/altnas/work/dimos/Salmo_WF/third_replicate_outputs"
@@ -365,12 +367,21 @@ def _run_trace_salvage(args, location_dirs, settings):
     """Generate the explicit v2 resolver config and run it once per dataset."""
     locations = []
     missing = []
+    mask_aware = set()
+    single_policy = set()
     for location, locdir in location_dirs:
         evidence = (locdir / EVIDENCE_CSV).resolve()
         coordinates = (locdir / VALID_CSV).resolve()
         walk_summary = (locdir / WALK_SUMMARY_CSV).resolve()
         if not evidence.is_file():
             missing.append(str(evidence))
+        else:
+            with evidence.open(newline="", encoding="utf-8-sig") as handle:
+                fields = next(csv.reader(handle), [])
+                mask_aware.add("fit2_mask_edge" in fields)
+                single_policy.add(SINGLE_EVIDENCE_POLICY if "single_evidence_policy" in fields
+                                  else "supported_m1_v1" if "spot_evidence_reason" in fields
+                                  else None)
         if not coordinates.is_file():
             missing.append(str(coordinates))
         if not walk_summary.is_file():
@@ -406,10 +417,17 @@ def _run_trace_salvage(args, location_dirs, settings):
             'location; missing: '
             + ', '.join(missing))
 
+    if (len(mask_aware) != 1 or len(single_policy) != 1
+            or (getattr(args, "mask_aware_qc", False)
+                and (False in mask_aware or None in single_policy))):
+        raise ValueError("Inconsistent replication QC versions. Run all Locations "
+                         "with the same mask-aware settings before merging.")
     config_payload = {
         'schema_version': 'trace_salvage_input_v1',
         'dataset': settings['dataset'],
         'evidence_schema': 'v2',
+        'legacy_v2_checks': False in mask_aware,
+        'single_evidence_policy': next(iter(single_policy)),
         'chromosome_order': settings['chromosome_order'],
         'ori_tp': settings['ori_tp'],
         'ter_tp': settings['ter_tp'],
@@ -546,6 +564,8 @@ def main():
         help='Comma-separated genomic TP order. Omit for a canonical preset.')
     salvage.add_argument('--trace_salvage_ori_tp', type=int, default=None)
     salvage.add_argument('--trace_salvage_ter_tp', type=int, default=None)
+    salvage.add_argument('--mask-aware-qc', action='store_true',
+                         help='Require mask-aware QC evidence in every Location.')
     salvage.add_argument(
         '--trace_salvage_xy_pixel_nm', type=float, default=None,
         help='Lateral pixel calibration. Omit for a canonical preset.')

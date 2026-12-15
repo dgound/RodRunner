@@ -12,9 +12,8 @@ co-located C library ``topology_engine.so``::
 
     gcc -O3 -fopenmp -shared -fPIC -o topology_engine.so topology_engine.c -lm
 
-Input CSVs are streamed in row chunks (``--chunk-rows``); only the columns
-needed are retained and only for walks that can reach a topology calculation,
-so memory is bounded by the candidate count rather than by the evidence file.
+Input CSVs are streamed in row chunks (``--chunk-rows``). The driver retains
+per-walk state and repeat pairs. Only candidates need complete geometry.
 """
 from __future__ import annotations
 
@@ -30,6 +29,7 @@ import tempfile
 import time
 from collections import Counter, namedtuple
 from pathlib import Path
+from statistics import median
 
 ENGINE_SO = Path(__file__).with_name("topology_engine.so")
 GEOMETRY_TOL_NM = 1e-6
@@ -48,14 +48,23 @@ MIN_PERTURBATION_AGREEMENT = 0.95
 DEFAULT_MAX_CROSSINGS = 16
 DEFAULT_CHUNK_ROWS = 100_000
 
-SCHEMA_VERSION = "chromosome-topology-v1"
+SCHEMA_VERSION = "chromosome-topology-v2"
 COORDINATE_FRAME = "XYZ_nm"
+DRAW_FIELDS = (
+    "PerturbationAgreement", "PerturbationUnknown", "PerturbationInvalid",
+    "DrawsEvaluated", "DrawsChanged", "DrawsReassigned", "PerturbationStatus",
+)
+PROJECTION_FIELDS = (
+    "PrimaryProjections", "PrimaryCapped", "PrimaryNoProjection",
+    "AlternateProjections", "AlternateCapped", "AlternateNoProjection",
+    "AlternateYamadaNormalized", "AlternateProjectionStable", "DrawsCapped",
+)
 THETA_SUMMARY_FIELDS = (
     "Dataset", "Location", "WalkID", "GraphID", "ThetaStatus",
     "FailureReason", "NumDoubledLoci", "AssignmentCost",
     "AssignmentMargin", "YamadaPolynomial", "YamadaNormalized",
     "ProjectionStable", "PerturbationStable", "ForkModelStable",
-    "PerturbationAgreement", "PerturbationUnknown",
+    *DRAW_FIELDS, *PROJECTION_FIELDS,
 )
 THETA_POINT_FIELDS = (
     "Dataset", "Location", "WalkID", "GraphID", "StrandID",
@@ -67,8 +76,8 @@ LINK_SUMMARY_FIELDS = (
     "Dataset", "Location", "WalkID", "LinkID", "LinkStatus",
     "FailureReason", "NumLoci", "AssignmentCost", "AssignmentMargin",
     "LinkingNumber", "MinInterLoopDistanceNm", "AssignmentStable",
-    "PerturbationStable", "DisjointStable", "PerturbationAgreement",
-    "PerturbationUnknown",
+    "PerturbationStable", "DisjointStable", "ProjectionsValid",
+    "ProjectionAgreement", *DRAW_FIELDS,
 )
 LINK_POINT_FIELDS = (
     "Dataset", "Location", "WalkID", "LinkID", "LoopID",
@@ -89,7 +98,8 @@ LINK_LOOPS = ("sister_A", "sister_B")
 PATTERN_STATUSES = (
     "not_theta_ori_not_doubled", "not_theta_one_sided",
     "fully_doubled_not_theta", "theta_pattern_supported",
-    "theta_pattern_discordant",
+    "theta_pattern_discordant", "indeterminate_ori",
+    "indeterminate_completion", "full_candidate_incomplete",
 )
 TRACE_STATUSES = (
     "theta_traceable", "theta_geometry_incomplete", "theta_not_traceable")
@@ -139,6 +149,13 @@ class CrossingsExceeded(TopologyValidationError):
     """Every generic projection needs more crossings than allowed."""
 
 
+class NoProjection(TopologyValidationError):
+    """No generic view was found in a projection search."""
+
+
+DrawCounts = namedtuple("DrawCounts", "agree invalid unknown reassigned capped")
+
+
 class Assignment(namedtuple(
         "Assignment",
         "loci sister_a sister_b state_path total_cost runner_up_cost")):
@@ -163,6 +180,11 @@ class Engine:
                 f"{self.path} is missing; build it with: gcc -O3 -fopenmp "
                 "-shared -fPIC -o topology_engine.so topology_engine.c -lm")
         lib = ctypes.CDLL(str(self.path))
+        if (not all(hasattr(lib, name) for name in (
+                "link_perturbation_v2", "theta_perturbation_v2", "topology_pattern_version"))
+                or lib.topology_pattern_version() != 2):
+            raise TopologyDetectionError(
+                f"{self.path} is outdated. Rebuild topology_engine.so from topology_engine.c")
         D = ctypes.POINTER(ctypes.c_double)
         I = ctypes.POINTER(ctypes.c_int)
         c_int, c_uint, c_double = ctypes.c_int, ctypes.c_uint, ctypes.c_double
@@ -173,15 +195,15 @@ class Engine:
         lib.theta_pattern.argtypes = [c_int, c_int, c_int, c_uint, c_uint] + [I] * 8
         lib.compute_linking.argtypes = [
             D, c_int, D, c_int, c_int, c_double, c_double, I, I, I, I, D]
-        lib.link_perturbation.argtypes = [
+        lib.link_perturbation_v2.argtypes = [
             D, c_int, D, c_int, c_int, c_double, c_double, c_int, c_double, c_double,
-            ctypes.c_ulonglong, c_int, I, I]
-        lib.theta_perturbation.argtypes = [
+            ctypes.c_ulonglong, c_int, c_int, c_double, I, I, I, I]
+        lib.theta_perturbation_v2.argtypes = [
             D, c_int, D, D, c_int, c_int, c_double, c_int, ctypes.c_ulonglong, c_int,
-            c_int, c_double, c_double, I, I, I, I]
+            c_int, c_double, c_double, I, I, I, I, I, I]
         for name in ("compute_yamada", "validate_theta_strands", "assign_sisters",
-                     "theta_pattern", "compute_linking", "link_perturbation",
-                     "theta_perturbation", "get_poly_size",
+                     "theta_pattern", "compute_linking", "link_perturbation_v2",
+                     "theta_perturbation_v2", "get_poly_size",
                      "get_offset", "get_link_nongeneric_sentinel", "get_max_loci",
                      "has_openmp", "get_memo_budget_mb"):
             getattr(lib, name).restype = c_int
@@ -191,6 +213,7 @@ class Engine:
         self.poly_size = lib.get_poly_size()
         self.offset = lib.get_offset()
         self.max_loci = lib.get_max_loci()
+        self.max_crossings = lib.get_max_crossings()
         self.openmp = bool(lib.has_openmp())
         self.memo_budget_mb = lib.get_memo_budget_mb()
 
@@ -263,7 +286,13 @@ class Engine:
             raise TopologyValidationError(
                 THETA_VALIDATION_MESSAGES[rc].format(i=which.value))
 
+    def check_cap(self, cap):
+        if not 1 <= cap <= self.max_crossings:
+            raise TopologyDetectionError(
+                f"max_crossings must be between 1 and {self.max_crossings}")
+
     def yamada(self, strands, *, tries, seed, max_crossings):
+        self.check_cap(max_crossings)
         points, lens = self._strands(strands)
         raw = (ctypes.c_int * self.poly_size)()
         norm = (ctypes.c_int * self.poly_size)()
@@ -273,7 +302,7 @@ class Engine:
             int(max_crossings), raw, norm, ctypes.byref(crossings),
             ctypes.byref(vertices))
         if rc == -1:
-            raise TopologyValidationError(
+            raise NoProjection(
                 "no generic projection found for the theta graph")
         if rc == -2:
             raise CrossingsExceeded(
@@ -309,7 +338,7 @@ class Engine:
                 "classical linking number requires mutually disjoint loops; "
                 f"minimum distance is {distance.value:g} nm")
         if rc == -21:
-            raise TopologyValidationError(
+            raise NoProjection(
                 "no generic projection found for the two loops")
         if rc:
             raise TopologyValidationError("loops exceed engine size limits")
@@ -319,36 +348,42 @@ class Engine:
         return Linking(number.value, valid.value, stability, stable, distance.value)
 
     def link_perturbation(self, loop_a, loop_b, *, n_projections, draws, sigma_xy,
-                          sigma_z, seed, nominal):
+                          sigma_z, seed, nominal, details=False):
         """Count noise draws whose linking number equals ``nominal``."""
         a, b = self._flat(loop_a), self._flat(loop_b)
-        agree, invalid = ctypes.c_int(), ctypes.c_int()
-        rc = self.lib.link_perturbation(
+        counts = [ctypes.c_int() for _ in range(4)]
+        rc = self.lib.link_perturbation_v2(
             a, len(loop_a), b, len(loop_b), int(n_projections), LINK_PROJECTION_PHASE,
             GEOMETRY_TOL_NM, int(draws), float(sigma_xy), float(sigma_z),
             int(seed) & 0xFFFFFFFFFFFFFFFF, int(nominal),
-            ctypes.byref(agree), ctypes.byref(invalid))
+            LINK_MIN_VALID_PROJECTIONS, LINK_MIN_PROJECTION_STABILITY,
+            *(ctypes.byref(c) for c in counts))
         if rc:
             raise TopologyValidationError("loops exceed engine size limits")
-        return agree.value, invalid.value
+        result = DrawCounts(*(c.value for c in counts), 0)
+        return result if details else (result.agree, result.invalid + result.unknown)
 
     def theta_perturbation(self, singles, sister_a, sister_b, *, boundary_midpoint,
                            tries, seed, max_crossings, draws, sigma_xy, sigma_z,
-                           nominal_terms):
+                           nominal_terms, details=False):
         """Count noise draws reproducing ``nominal_terms``; also invalid/unknown."""
+        self.check_cap(max_crossings)
+        if len(sister_a) != len(sister_b):
+            raise TopologyValidationError("sister lengths differ")
         nominal = (ctypes.c_int * self.poly_size)()
         for exponent, coefficient in nominal_terms:
             nominal[exponent + self.offset] = coefficient
-        agree, invalid, unknown = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
-        rc = self.lib.theta_perturbation(
+        counts = [ctypes.c_int() for _ in range(5)]
+        rc = self.lib.theta_perturbation_v2(
             self._flat(singles), len(singles), self._flat(sister_a), self._flat(sister_b),
             len(sister_a), int(boundary_midpoint), GEOMETRY_TOL_NM, int(tries),
             int(seed) & 0xFFFFFFFFFFFFFFFF, int(max_crossings), int(draws),
             float(sigma_xy), float(sigma_z), nominal,
-            ctypes.byref(agree), ctypes.byref(invalid), ctypes.byref(unknown))
+            *(ctypes.byref(c) for c in counts))
         if rc:
             raise TopologyValidationError("theta graph exceeds engine size limits")
-        return agree.value, invalid.value, unknown.value
+        result = DrawCounts(*(c.value for c in counts))
+        return result if details else result[:3]
 
 
 def _format_laurent(terms, variable="A"):
@@ -803,7 +838,125 @@ def load_evidence(path, config, candidates, evidence_mode, chunk_rows):
     return evidence
 
 
-def load_coordinates(path, config, candidates, *, require_ownership, chunk_rows):
+def _run_metadata(coordinates, config, states, *, calibrated):
+    """Bind legacy geometry to the run that produced the full-schema file."""
+    suffix = "trace_salvage_full_schema.csv"
+    paths, quality = {}, {}
+    source = "config"
+    if not coordinates.name.endswith(suffix):
+        return config, source, paths, quality
+
+    def read(name, path):
+        paths[name] = path
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TopologyDetectionError(f"{path}: expected a JSON object")
+        return data
+
+    def scales(data, path):
+        if not isinstance(data, dict):
+            raise TopologyDetectionError(f"{path}: missing pipeline geometry")
+        return tuple(_positive(data.get(k), f"{path} {k}")
+                     for k in ("xy_pixel_nm", "z_step_nm"))
+
+    def tp(value):
+        return f"TP{value:03d}" if isinstance(value, int) else value
+
+    sidecar = coordinates.with_name(coordinates.name[:-len(suffix)] +
+                                    "trace_salvage_config.json")
+    walk_quality = coordinates.with_name("walk_quality.json")
+    if sidecar.is_file():
+        data = read("trace_salvage_config", sidecar)
+        if {key[0] for key in states} != {data.get("dataset")}:
+            raise TopologyDetectionError(f"{sidecar}: dataset differs from evidence")
+        if (not isinstance(data.get("chromosome_order"), list) or
+                tuple(map(tp, data["chromosome_order"])) != config.layout.order or
+                tp(data.get("ori_tp")) != config.layout.ori or
+                tp(data.get("ter_tp")) != config.layout.ter):
+            raise TopologyDetectionError(f"{sidecar}: chromosome order or Ori/Ter mismatch")
+        xy, z = scales(data.get("geometry"), sidecar)
+        if calibrated and (xy, z) != (config.xy_pixel_nm, config.z_step_nm):
+            raise TopologyDetectionError(f"{sidecar}: geometry differs from calibrated config")
+        config = config._replace(xy_pixel_nm=xy, z_step_nm=z)
+        source = "trace_salvage_config"
+    if walk_quality.is_file():
+        quality = read("walk_quality", walk_quality)
+        xy, z = scales(quality, walk_quality)
+        if sidecar.is_file() or calibrated:
+            if (xy, z) != (config.xy_pixel_nm, config.z_step_nm):
+                raise TopologyDetectionError(f"{walk_quality}: conflicting pipeline geometry")
+        else:
+            config = config._replace(xy_pixel_nm=xy, z_step_nm=z)
+            source = "walk_quality"
+    return config, source, paths, quality
+
+
+class RepeatNoise:
+    """Robust dataset-level single-position scatter from the repeated locus."""
+    def __init__(self, pair, layout):
+        if (not isinstance(pair, (list, tuple)) or len(pair) != 2 or
+                not all(isinstance(tp, str) and tp.strip() for tp in pair) or
+                pair[0] not in layout.index or pair[1] in layout.index):
+            raise TopologyDetectionError(
+                "repeat pair must contain a chromosome locus and its separate repeat")
+        self.pair = tuple(pair)
+        self.index = layout.index
+        self.dataset = None
+        self.coverage = {}
+        self.positions = {}
+
+    def observe(self, key, xyz):
+        if self.dataset is not None and key[0] != self.dataset:
+            raise TopologyDetectionError("repeat coordinates differ from evidence dataset")
+        walk, tp = key[:3], key[3]
+        if tp in self.index:
+            self.coverage[walk] = self.coverage.get(walk, 0) | (1 << self.index[tp])
+        if tp in self.pair:
+            if key in self.positions:
+                raise TopologyDetectionError(f"duplicate repeat coordinate {key}")
+            self.positions[key] = tuple(_finite(v, f"{key} repeat coordinate") for v in xyz)
+
+    def estimate(self):
+        first, repeat = self.pair
+        full = (1 << len(self.index)) - 1
+        differences = [[], [], []]
+        for walk, coverage in self.coverage.items():
+            if coverage != full or walk + (repeat,) not in self.positions:
+                continue
+            a, b = self.positions[walk + (first,)], self.positions[walk + (repeat,)]
+            for axis in range(3):
+                differences[axis].append(b[axis] - a[axis])
+        n = len(differences[0])
+        if n < 100:
+            raise TopologyDetectionError(f"only {n} complete repeat pairs, need 100")
+        # Independent equal-variance acquisitions give Var(delta) = 2 sigma^2.
+        center = [median(axis) for axis in differences]
+        sx, sy, sz = [1.4826 * median(abs(x - m) for x in axis) / math.sqrt(2)
+                      for axis, m in zip(differences, center)]
+        xy = math.hypot(sx, sy) / math.sqrt(2)
+        return (_positive(xy, "repeat XY sigma"), _positive(sz, "repeat Z sigma"),
+                {"source": "repeat_mad", "repeat_pair": self.pair,
+                 "full_coverage_pairs": n, "median_delta_xyz_nm": center,
+                 "sigma_xyz_nm": [sx, sy, sz]})
+
+
+def _noise_plan(config, quality, pair, xy, z):
+    explicit = xy is not None or z is not None
+    if explicit and pair is not None:
+        raise TopologyDetectionError("choose a repeat pair or fixed noise sigmas")
+    if not explicit and pair is None and quality.get("status") == "ok":
+        pair = quality.get("repeat_pair")
+    if pair is not None:
+        return RepeatNoise(pair, config.layout), None
+    xy = PERTURB_XY_NM if xy is None else _finite(xy, "perturb_xy_nm")
+    z = PERTURB_Z_NM if z is None else _finite(z, "perturb_z_nm")
+    if min(xy, z) < 0:
+        raise TopologyDetectionError("noise sigmas must be non-negative")
+    return None, (xy, z, {"source": "fixed_override" if explicit else "fixed_fallback"})
+
+
+def load_coordinates(path, config, candidates, *, require_ownership, chunk_rows,
+                     repeat_noise=None, verify_scale=False):
     fields = set(_header(path))
     if not {"Location", "WalkID"} <= fields or not ({"TP", "tp"} & fields):
         raise TopologyDetectionError(
@@ -839,6 +992,7 @@ def load_coordinates(path, config, candidates, *, require_ownership, chunk_rows)
             return alias
         raise TopologyDetectionError(f"missing {name}; tried {[name, alias_name[name]]}")
     result, drift_by_acquisition = {}, {}
+    scale_checked = set()
     for chunk in _iter_chunks(path, columns, chunk_rows):
         for number, values in chunk:
             xyz_values = values[5:8]
@@ -850,14 +1004,19 @@ def load_coordinates(path, config, candidates, *, require_ownership, chunk_rows)
                 # Audit-only rejected attempts deliberately have no coordinates.
                 continue
             key = _locus_key(path, number, *values[:5])
-            if key[3] not in config.layout.index or key[:3] not in candidates:
+            if repeat_noise is not None:
+                repeat_noise.observe(key, xyz_values)
+            if key[3] not in config.layout.index:
+                continue
+            candidate = key[:3] in candidates
+            if not candidate and (not verify_scale or key[:2] in scale_checked):
                 continue
             label = f"{path}:{number}"
             if check_family and values[21].strip() != config.family_id:
                 raise TopologyDetectionError(
                     f"{label}: coordinate family {values[21].strip()!r} does not "
                     f"match configuration family {config.family_id!r}")
-            if key in result:
+            if candidate and key in result:
                 raise TopologyDetectionError(f"{label}: duplicate coordinate key {key}")
             xyz = tuple(_finite(value, f"{label} {name}")
                         for value, name in zip(xyz_values, coordinate_names))
@@ -866,6 +1025,11 @@ def load_coordinates(path, config, candidates, *, require_ownership, chunk_rows)
             drift = tuple(
                 _finite(pick_drift(values[i], values[i + 1], name), f"{label} {name}")
                 for i, name in ((11, "drift_z"), (13, "drift_y"), (15, "drift_x")))
+            if verify_scale:
+                _verify_transform(xyz, raw_xyz, drift, config, label)
+                scale_checked.add(key[:2])
+            if not candidate:
+                continue
             acquisition = key[:2] + (key[3],)
             if drift_by_acquisition.setdefault(acquisition, drift) != drift:
                 raise TopologyDetectionError(
@@ -919,14 +1083,19 @@ def _verify_coordinate_source(evidence, coordinate, config, label):
            for first, second in zip(source_xyz, coordinate.raw_xyz_px)):
         raise TopologyDetectionError(
             f"{label}: coordinate CSV raw centre differs from the v3 source")
-    dz, dy, dx = coordinate.drift_zyx_px
-    raw_x, raw_y, raw_z = coordinate.raw_xyz_px
+    _verify_transform(coordinate.xyz_nm, coordinate.raw_xyz_px,
+                      coordinate.drift_zyx_px, config, label)
+
+
+def _verify_transform(xyz, raw_xyz, drift, config, label):
+    dz, dy, dx = drift
+    raw_x, raw_y, raw_z = raw_xyz
     expected = ((raw_x - dx) * config.xy_pixel_nm,
                 (raw_y - dy) * config.xy_pixel_nm,
                 (raw_z - dz) * config.z_step_nm)
     # drift_correct serializes XYZ nm to 0.1 nm.
     if any(abs(observed - calculated) > 0.07
-           for observed, calculated in zip(coordinate.xyz_nm, expected)):
+           for observed, calculated in zip(xyz, expected)):
         raise TopologyDetectionError(
             f"{label}: drift-corrected XYZ is inconsistent with raw centre, "
             "drift, and configured pixel size")
@@ -1033,8 +1202,7 @@ def _failure_summary(key, identifier, *, theta, count, status, reason):
             "AssignmentCost": "", "AssignmentMargin": "",
             "YamadaPolynomial": "", "YamadaNormalized": "",
             "ProjectionStable": "", "PerturbationStable": "",
-            "ForkModelStable": "", "PerturbationAgreement": "",
-            "PerturbationUnknown": "",
+            "ForkModelStable": "", **dict.fromkeys(DRAW_FIELDS + PROJECTION_FIELDS, ""),
         }
     return {
         "Dataset": key[0], "Location": key[1], "WalkID": key[2],
@@ -1042,18 +1210,119 @@ def _failure_summary(key, identifier, *, theta, count, status, reason):
         "NumLoci": count, "AssignmentCost": "", "AssignmentMargin": "",
         "LinkingNumber": "", "MinInterLoopDistanceNm": "",
         "AssignmentStable": "", "PerturbationStable": "",
-        "DisjointStable": "", "PerturbationAgreement": "",
-        "PerturbationUnknown": "",
+        "DisjointStable": "", "ProjectionsValid": "", "ProjectionAgreement": "",
+        **dict.fromkeys(DRAW_FIELDS, ""),
     }
 
 
+class Projections(namedtuple("Projections", "results capped nongeneric")):
+    @property
+    def stable(self):
+        if len(self.results) < 2:
+            return ""
+        return int(len({r.normalized_terms for r in self.results}) == 1)
+
+    @property
+    def best(self):
+        return min(self.results, key=lambda r: r.crossings, default=None)
+
+    def fields(self, prefix):
+        return {prefix + "Projections": len(self.results),
+                prefix + "Capped": self.capped,
+                prefix + "NoProjection": self.nongeneric}
+
+
 def _evaluate_theta(engine, strands, *, seeds, tries, max_crossings):
-    """Yamada invariant across projection seeds; stable if all agree."""
-    results = tuple(engine.yamada(strands, tries=tries, seed=seed,
-                                  max_crossings=max_crossings) for seed in seeds)
-    reference = results[0].normalized_terms
-    stable = all(result.normalized_terms == reference for result in results[1:])
-    return results, stable
+    """Keep successful projections even if another seed exhausts its budget."""
+    results, capped, nongeneric = [], 0, 0
+    for seed in seeds:
+        try:
+            results.append(engine.yamada(strands, tries=tries, seed=seed,
+                                         max_crossings=max_crossings))
+        except CrossingsExceeded:
+            capped += 1
+        except NoProjection:
+            nongeneric += 1
+    return Projections(results, capped, nongeneric)
+
+
+def _draw_summary(counts, draws):
+    """Report observed agreement and bound the verdict over unresolved draws."""
+    evaluated = draws - counts.invalid - counts.unknown
+    changed = evaluated - counts.agree
+    required = math.ceil(draws * MIN_PERTURBATION_AGREEMENT)
+    if counts.agree >= required:
+        status, stable = "stable", 1
+    elif draws - changed < required:
+        status, stable = "changed", 0
+    else:
+        # The uncomputed outcomes could move the result across the threshold.
+        status, stable = "inconclusive", ""
+    return {
+        "PerturbationAgreement": counts.agree / evaluated if evaluated else "",
+        "PerturbationStable": stable, "PerturbationStatus": status,
+        "PerturbationUnknown": counts.unknown / draws,
+        "PerturbationInvalid": counts.invalid / draws,
+        "DrawsEvaluated": evaluated, "DrawsChanged": changed,
+        "DrawsReassigned": counts.reassigned,
+    }
+
+
+def _theta_evaluation(engine, primary, alternate, singles, assignment, identifier,
+                      *, seeds, tries, max_crossings, draws, sigma_xy, sigma_z,
+                      reasons, crossings_seen):
+    settings = dict(seeds=seeds, tries=tries, max_crossings=max_crossings)
+    main = _evaluate_theta(engine, primary, **settings)
+    incomplete = []
+    try:
+        engine.validate_theta(alternate)
+    except TopologyValidationError as exc:
+        alt = Projections([], 0, 0)
+        incomplete.append(f"alternate fork geometry invalid: {exc}")
+    else:
+        alt = _evaluate_theta(engine, alternate, **settings)
+
+    row = {**main.fields("Primary"), **alt.fields("Alternate"),
+           "ProjectionStable": main.stable, "AlternateProjectionStable": alt.stable,
+           "AlternateYamadaNormalized": (_format_laurent(alt.best.normalized_terms)
+                                        if alt.best else "")}
+    for model, result in (("primary", main), ("alternate", alt)):
+        if result.stable == "":
+            incomplete.append(f"{model} fork model has {len(result.results)} usable "
+                              f"projections ({result.capped} over cap, "
+                              f"{result.nongeneric} non-generic)")
+        elif not result.stable:
+            reasons.append(f"{model} Yamada polynomial changes across projections")
+        if any(r.vertices != 2 for r in result.results):
+            reasons.append(f"{model} Yamada reconstruction has extra graph vertices")
+
+    ref = main.best
+    if ref is None:
+        crossings_seen["unknown"] += 1
+        row["ThetaStatus"] = "theta_unknown"
+    else:
+        crossings_seen[ref.crossings] += 1
+        row["YamadaPolynomial"] = _format_laurent(ref.raw_terms)
+        row["YamadaNormalized"] = _format_laurent(ref.normalized_terms)
+        if main.stable == 1 and alt.stable == 1:
+            equal = ref.normalized_terms == alt.best.normalized_terms
+            row["ForkModelStable"] = int(equal)
+            if not equal:
+                reasons.append("Yamada polynomial changes with fork model")
+        counts = engine.theta_perturbation(
+            singles, assignment.sister_a, assignment.sister_b,
+            boundary_midpoint=True, tries=tries, seed=_seed_for(identifier),
+            max_crossings=max_crossings, draws=draws, sigma_xy=sigma_xy,
+            sigma_z=sigma_z, nominal_terms=ref.normalized_terms, details=True)
+        row.update(_draw_summary(counts, draws), DrawsCapped=counts.capped)
+        if row["PerturbationStatus"] == "changed":
+            reasons.append("Yamada polynomial changes under localization noise")
+        elif row["PerturbationStatus"] == "inconclusive":
+            incomplete.append("insufficient completed noise draws to decide stability")
+        row["ThetaStatus"] = ("theta_unstable" if reasons else
+                              "theta_unknown" if incomplete else "nominal_theta_graph")
+    reasons.extend(incomplete)
+    return row
 
 
 def _seed_for(identifier):
@@ -1075,11 +1344,12 @@ def detect(
     evidence_mode="calibrated-v3", evaluate_yamada_polynomial=True,
     chunk_rows=DEFAULT_CHUNK_ROWS, engine_path=ENGINE_SO, threads=None,
     perturb_draws=LINK_PERTURB_DRAWS, theta_perturb_draws=THETA_PERTURB_DRAWS,
-    perturb_xy_nm=PERTURB_XY_NM, perturb_z_nm=PERTURB_Z_NM,
+    perturb_xy_nm=None, perturb_z_nm=None, repeat_pair=None,
 ):
     started = time.time()
     config = load_config(config_path)
     engine = Engine(engine_path)
+    engine.check_cap(max_crossings)
     if threads:
         engine.set_threads(threads)
     layout = config.layout
@@ -1088,6 +1358,14 @@ def detect(
     yamada_seeds = tuple(int(seed) for seed in yamada_seeds)
     if not yamada_seeds:
         raise TopologyDetectionError("at least one projection seed is required")
+
+    if (len(set(yamada_seeds)) != len(yamada_seeds) or
+            any(not 0 <= seed < 2**64 for seed in yamada_seeds)):
+        raise TopologyDetectionError("projection seeds must be distinct unsigned 64-bit integers")
+    if min(perturb_draws, theta_perturb_draws, yamada_tries, chunk_rows) < 1:
+        raise TopologyDetectionError("draws, projection tries and chunk size must be positive")
+    if not LINK_MIN_VALID_PROJECTIONS <= link_projections <= 65536:
+        raise TopologyDetectionError("link projections must be between 16 and 65536")
 
     if evidence_mode == "calibrated-v3":
         if reduction_manifest is None:
@@ -1104,6 +1382,17 @@ def detect(
     else:
         raise TopologyDetectionError(f"unsupported evidence_mode {evidence_mode!r}")
 
+    config, geometry_source, metadata, quality = _run_metadata(
+        coordinate_path, config, states, calibrated=require_ownership)
+    _log(f"geometry from {geometry_source}: XY {config.xy_pixel_nm:g} nm, "
+         f"Z {config.z_step_nm:g} nm")
+    repeat_noise, noise = _noise_plan(
+        config, quality, repeat_pair, perturb_xy_nm, perturb_z_nm)
+    if repeat_noise is not None:
+        datasets = {k[0] for k in states}
+        if len(datasets) != 1:
+            raise TopologyDetectionError("repeat calibration requires a single dataset")
+        repeat_noise.dataset = datasets.pop()
     pattern_counts = Counter()
     candidates = {}
     for key, (_seen, _evaluable, doubled, confident) in states.items():
@@ -1118,7 +1407,13 @@ def detect(
     evidence = load_evidence(locus_path, config, candidates, evidence_mode, chunk_rows)
     coordinates = load_coordinates(
         coordinate_path, config, candidates, require_ownership=require_ownership,
-        chunk_rows=chunk_rows)
+        chunk_rows=chunk_rows, repeat_noise=repeat_noise, verify_scale=not require_ownership)
+    if repeat_noise is not None:
+        noise = repeat_noise.estimate()
+        del repeat_noise
+    perturb_xy_nm, perturb_z_nm, calibration = noise
+    _log(f"noise from {calibration['source']}: XY {perturb_xy_nm:.3g} nm, "
+         f"Z {perturb_z_nm:.3g} nm")
     _log(f"evidence and coordinates loaded for candidates ({time.time() - started:.0f}s)")
 
     theta_summaries, theta_points, link_summaries, link_points = [], [], [], []
@@ -1192,70 +1487,22 @@ def detect(
                 primary = _theta_strands(assignment, singles, boundary_midpoint=True)
                 alternate = _theta_strands(assignment, singles, boundary_midpoint=False)
                 engine.validate_theta(primary)
-                engine.validate_theta(alternate)
-                raw_polynomial = normalized_polynomial = ""
-                projection_stable = fork_stable = ""
-                perturbation_stable = agreement = unknown_fraction = ""
-                if not evaluate_yamada_polynomial:
-                    status = ("nominal_theta_geometry" if not reasons
-                              else "theta_geometry_unstable")
+                summary = _failure_summary(
+                    key, identifier, theta=True, count=n_doubled,
+                    status="theta_geometry_unstable" if reasons else "nominal_theta_geometry",
+                    reason="")
+                if evaluate_yamada_polynomial:
+                    summary.update(_theta_evaluation(
+                        engine, primary, alternate, singles, assignment, identifier,
+                        seeds=yamada_seeds, tries=yamada_tries, max_crossings=max_crossings,
+                        draws=theta_perturb_draws, sigma_xy=perturb_xy_nm,
+                        sigma_z=perturb_z_nm, reasons=reasons, crossings_seen=crossings_seen))
                 else:
-                    try:
-                        primary_results, primary_stable = _evaluate_theta(
-                            engine, primary, seeds=yamada_seeds, tries=yamada_tries,
-                            max_crossings=max_crossings)
-                        alternate_results, alternate_stable = _evaluate_theta(
-                            engine, alternate, seeds=yamada_seeds, tries=yamada_tries,
-                            max_crossings=max_crossings)
-                    except CrossingsExceeded as exc:
-                        crossings_seen["unknown"] += 1
-                        reasons.append(str(exc))
-                        status = "theta_unknown"
-                    else:
-                        crossings_seen[primary_results[0].crossings] += 1
-                        fork_stable = int(
-                            alternate_stable and
-                            primary_results[0].normalized_terms ==
-                            alternate_results[0].normalized_terms)
-                        if not primary_stable:
-                            reasons.append("Yamada polynomial changes across projections")
-                        if not fork_stable:
-                            reasons.append("Yamada polynomial changes with fork model")
-                        if any(result.vertices != 2
-                               for result in primary_results + alternate_results):
-                            reasons.append("Yamada reconstruction has extra graph vertices")
-                        agree, _invalid, unknown = engine.theta_perturbation(
-                            singles, assignment.sister_a, assignment.sister_b,
-                            boundary_midpoint=True, tries=yamada_tries,
-                            seed=_seed_for(identifier), max_crossings=max_crossings,
-                            draws=theta_perturb_draws, sigma_xy=perturb_xy_nm,
-                            sigma_z=perturb_z_nm,
-                            nominal_terms=primary_results[0].normalized_terms)
-                        agreement = agree / theta_perturb_draws
-                        unknown_fraction = unknown / theta_perturb_draws
-                        perturbation_stable = int(agreement >= MIN_PERTURBATION_AGREEMENT)
-                        if not perturbation_stable:
-                            reasons.append("Yamada polynomial changes under localization noise")
-                        status = "nominal_theta_graph" if not reasons else "theta_unstable"
-                        raw_polynomial = _format_laurent(primary_results[0].raw_terms)
-                        normalized_polynomial = _format_laurent(
-                            primary_results[0].normalized_terms)
-                        projection_stable = int(primary_stable)
-                theta_summaries.append({
-                    "Dataset": key[0], "Location": key[1], "WalkID": key[2],
-                    "GraphID": identifier, "ThetaStatus": status,
-                    "FailureReason": "; ".join(reasons),
-                    "NumDoubledLoci": n_doubled,
-                    "AssignmentCost": assignment.total_cost,
-                    "AssignmentMargin": assignment.cost_margin,
-                    "YamadaPolynomial": raw_polynomial,
-                    "YamadaNormalized": normalized_polynomial,
-                    "ProjectionStable": projection_stable,
-                    "PerturbationStable": perturbation_stable,
-                    "ForkModelStable": fork_stable,
-                    "PerturbationAgreement": agreement,
-                    "PerturbationUnknown": unknown_fraction,
-                })
+                    engine.validate_theta(alternate)
+                summary.update(AssignmentCost=assignment.total_cost,
+                               AssignmentMargin=assignment.cost_margin,
+                               FailureReason="; ".join(reasons))
+                theta_summaries.append(summary)
                 theta_points.extend(_theta_points(
                     key, identifier, config, pattern, assignment, singles,
                     single_errors, component_pairs))
@@ -1268,37 +1515,53 @@ def detect(
                 evaluation = engine.linking(
                     assignment.sister_a, assignment.sister_b,
                     n_projections=link_projections)
-                if not evaluation.stable:
+                too_few = evaluation.projections_valid < LINK_MIN_VALID_PROJECTIONS
+                if evaluation.projection_stability < LINK_MIN_PROJECTION_STABILITY:
                     reasons.append("linking number changes across projections")
-                agree, invalid = engine.link_perturbation(
+                counts = engine.link_perturbation(
                     assignment.sister_a, assignment.sister_b,
                     n_projections=link_projections, draws=perturb_draws,
                     sigma_xy=perturb_xy_nm, sigma_z=perturb_z_nm,
-                    seed=_seed_for(identifier), nominal=evaluation.linking_number)
-                agreement = agree / perturb_draws
-                perturbation_stable = int(agreement >= MIN_PERTURBATION_AGREEMENT)
-                if not perturbation_stable:
+                    seed=_seed_for(identifier), nominal=evaluation.linking_number,
+                    details=True)
+                noise = _draw_summary(counts, perturb_draws)
+                if noise["PerturbationStatus"] == "changed":
                     reasons.append("linking number changes under localization noise")
+                incomplete = []
+                if too_few:
+                    incomplete.append("insufficient valid link projections")
+                if noise["PerturbationStatus"] == "inconclusive":
+                    incomplete.append("insufficient completed noise draws to decide stability")
                 if reasons:
                     status = "link_unstable"
+                elif incomplete:
+                    status = "link_unknown"
                 elif evaluation.linking_number:
                     status = "nominal_linked_polygon"
                 else:
-                    status = "nominal_unlinked_polygon"
+                    status = "nominal_zero_linking_number"
                 link_summaries.append({
                     "Dataset": key[0], "Location": key[1], "WalkID": key[2],
                     "LinkID": identifier, "LinkStatus": status,
-                    "FailureReason": "; ".join(reasons),
+                    "FailureReason": "; ".join(reasons + incomplete),
                     "NumLoci": len(layout.order),
                     "AssignmentCost": assignment.total_cost,
                     "AssignmentMargin": assignment.cost_margin,
                     "LinkingNumber": evaluation.linking_number,
                     "MinInterLoopDistanceNm": evaluation.min_distance_nm,
                     "AssignmentStable": int(assignment_stable),
-                    "PerturbationStable": perturbation_stable, "DisjointStable": "",
-                    "PerturbationAgreement": agreement,
-                    "PerturbationUnknown": invalid / perturb_draws,
+                    "ProjectionsValid": evaluation.projections_valid,
+                    "ProjectionAgreement": evaluation.projection_stability,
+                    "DisjointStable": "", **noise,
                 })
+                link_points.extend(_link_points(
+                    key, identifier, config, assignment, component_pairs))
+            except NoProjection as exc:
+                summary = _failure_summary(
+                    key, identifier, theta=False, count=len(layout.order),
+                    status="link_unknown", reason=str(exc))
+                summary["ProjectionsValid"] = 0
+                link_summaries.append(summary)
                 link_points.extend(_link_points(
                     key, identifier, config, assignment, component_pairs))
             except TopologyValidationError as exc:
@@ -1320,11 +1583,13 @@ def detect(
             "locus_results": _sha256(locus_path),
             "coordinates": _sha256(coordinate_path),
             "config": _sha256(config_source),
+            **{name: _sha256(path) for name, path in metadata.items()},
         },
         "input_paths": {
             "locus_results": str(locus_path.resolve()),
             "coordinates": str(coordinate_path.resolve()),
             "config": str(config_source.resolve()),
+            **{name: str(path.resolve()) for name, path in metadata.items()},
         },
         "evidence_mode": evidence_mode,
         "publication_calibrated": evidence_mode == "calibrated-v3",
@@ -1337,9 +1602,12 @@ def detect(
                 "was required",
                 "strict center-ownership provenance was not required",
             ]),
+        "geometry": {"source": geometry_source, "xy_pixel_nm": config.xy_pixel_nm,
+                     "z_step_nm": config.z_step_nm},
         "coordinate_transform": "XYZ_nm=(raw_target_px-drift_px)*axis_scale_nm",
         "fork_models": ["boundary_midpoint", "replicated_pair_midpoint"],
-        "uncertainty": "not_available_from_v3_component_centres",
+        "uncertainty": "dataset-level sensitivity model, component errors unavailable",
+        "projection_policy": "independent seeds, at least two usable views per fork model",
         "walks_total": walks_total,
         "walks_reaching_topology_geometry": len(candidates),
         "pattern_counts": dict(sorted(pattern_counts.items())),
@@ -1363,6 +1631,10 @@ def detect(
             "link_draws": perturb_draws, "theta_draws": theta_perturb_draws,
             "sigma_xy_nm": perturb_xy_nm, "sigma_z_nm": perturb_z_nm,
             "min_agreement": MIN_PERTURBATION_AGREEMENT,
+            "calibration": calibration,
+            "sisters_reassigned": True,
+            "agreement_denominator": "evaluated draws",
+            "decision": "bound agreement over all possible unresolved outcomes",
             "noise_model": ("independent Gaussian per observed locus; theta forks "
                             "recomputed from perturbed neighbours (boundary-midpoint model)"),
         },
@@ -1515,8 +1787,8 @@ def build_parser():
     parser.add_argument("--yamada-tries", type=int, default=60)
     parser.add_argument(
         "--max-crossings", type=int, default=DEFAULT_MAX_CROSSINGS,
-        help=("report theta_unknown instead of evaluating a theta whose "
-              "best projection has more crossings (skein states grow as 3^c)"))
+        help=("skip projections above this crossing count (default 16, maximum 32). "
+              "Preserve successful results from other seeds and fork models."))
     parser.add_argument("--link-projections", type=int, default=96)
     parser.add_argument(
         "--perturb-draws", type=int, default=LINK_PERTURB_DRAWS,
@@ -1524,10 +1796,13 @@ def build_parser():
     parser.add_argument(
         "--theta-perturb-draws", type=int, default=THETA_PERTURB_DRAWS,
         help="noise re-draws of all observed loci per evaluated theta (one polynomial each)")
-    parser.add_argument("--perturb-xy-nm", type=float, default=PERTURB_XY_NM,
-                        help="Gaussian sigma added to X and Y (nm) per draw")
-    parser.add_argument("--perturb-z-nm", type=float, default=PERTURB_Z_NM,
-                        help="Gaussian sigma added to Z (nm) per draw")
+    parser.add_argument("--repeat-pair", nargs=2, metavar=("FIRST", "REPEAT"),
+                        help="calibrate noise from two TP names, e.g. TP002 TP022 "
+                             "(default: walk_quality.json when available)")
+    parser.add_argument("--perturb-xy-nm", type=float,
+                        help="use fixed XY noise in nm, disabling repeat calibration")
+    parser.add_argument("--perturb-z-nm", type=float,
+                        help="use fixed Z noise in nm, disabling repeat calibration")
     parser.add_argument(
         "--chunk-rows", type=int, default=DEFAULT_CHUNK_ROWS,
         help="CSV rows resident per chunk; smaller files load as one chunk")
@@ -1541,7 +1816,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if (args.yamada_tries < 1 or args.link_projections < LINK_MIN_VALID_PROJECTIONS
             or args.max_crossings < 1 or args.chunk_rows < 1 or args.perturb_draws < 1
-            or args.theta_perturb_draws < 1 or args.perturb_xy_nm < 0 or args.perturb_z_nm < 0):
+            or args.theta_perturb_draws < 1):
         print("error: --yamada-tries, --max-crossings, --chunk-rows and --*perturb-draws "
               f"must be positive, --perturb-*-nm non-negative and --link-projections >= "
               f"{LINK_MIN_VALID_PROJECTIONS}", file=sys.stderr)
@@ -1560,8 +1835,9 @@ def main(argv=None):
             evaluate_yamada_polynomial=not args.skip_yamada,
             chunk_rows=args.chunk_rows, threads=threads,
             perturb_draws=args.perturb_draws, theta_perturb_draws=args.theta_perturb_draws,
-            perturb_xy_nm=args.perturb_xy_nm, perturb_z_nm=args.perturb_z_nm)
-    except (TopologyDetectionError, TopologyValidationError, OSError) as exc:
+            perturb_xy_nm=args.perturb_xy_nm, perturb_z_nm=args.perturb_z_nm,
+            repeat_pair=args.repeat_pair)
+    except (TopologyDetectionError, TopologyValidationError, OSError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     for name, path in paths.items():

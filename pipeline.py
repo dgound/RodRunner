@@ -31,6 +31,7 @@ Re-run from existing masks:
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -116,7 +117,7 @@ def parse_args(argv=None):
     gates.add_argument('--min-amp-ratio', type=float, default=0.5,
                        help='Amplitude ratio gate (default: 0.5)')
     gates.add_argument('--se-correction-factor', type=float, default=10.0,
-                       help='SE correction factor for LCB gate (default: 10.0)')
+                       help='SE multiplier for both separation bounds (default: 10.0)')
 
     layout = p.add_argument_group('genomic layout')
     layout.add_argument('--ori-tp', type=int, default=17,
@@ -163,6 +164,8 @@ def parse_args(argv=None):
                             '(default: output directory name)')
 
     args = p.parse_args(argv)
+    if not math.isfinite(args.se_correction_factor) or args.se_correction_factor < 1:
+        p.error('--se-correction-factor must be finite and >= 1')
     if args.drift_xy_method == 'field_registration' and args.segmentation != '2p5d-zgated':
         p.error('field_registration requires --segmentation 2p5d-zgated')
     return args
@@ -371,6 +374,7 @@ def process_location(loc, args, work, env):
     # --- 5. Replication QC ---
     run_step('5. Replication QC', [
         py, os.path.join(pd, 'replication_qc.py'),
+        '--mask-aware-qc',
         '--input_csv', loc640,
         '--probe0_dir', str(work / 'probe_0'),
         '--mask_path', mask,
@@ -496,6 +500,7 @@ def run_merge(args, output_dir, env):
 
         cmd += [
             '--trace_salvage',
+            '--mask-aware-qc',
             '--trace_salvage_dataset', dataset_id,
             '--trace_salvage_outdir', merged_dir,
             '--trace_salvage_output_prefix', dataset_id,
@@ -584,7 +589,7 @@ def main(argv=None):
           f'fov={args.fov_size} px, sigma_z_max={args.sigma_z_max}'
           f', min_sbr={args.min_sbr}'
           f', preprocess={"off" if args.no_preprocess else "on"}')
-    print(f'gates: amp_ratio>={args.min_amp_ratio}, '
+    print(f'gates: mask-aware-v1, amp_ratio>={args.min_amp_ratio}, '
           f'sep>={args.min_spot_sep_nm} nm, '
           f'sep_xy>={args.min_spot_sep_xy_nm} nm, '
           f'SE_corr={args.se_correction_factor}x, '

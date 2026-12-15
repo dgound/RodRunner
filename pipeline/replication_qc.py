@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Replication QC for 640 localizations.
 
-Detects likely replicating / split loci from raw 640 TP crops. The saved
+Checks for two spatially resolved foci in raw 640 TP crops. The saved
 one-spot localization is an initializer only. QC refits both candidate models
 on the same owning-mask plus physical-shell support with identical nuisance
 parameter bounds:
 
   - M1 = one Gaussian + background (8 parameters)
   - M2 = two Gaussians with shared sigma_{x,y,z} + background (12 parameters)
-  - M2 uses four deterministic starts from two positive-residual peaks
+  - M2 starts from two positive-residual peaks at two amplitude splits.
+    Mask-aware fits retry with residual projections across the crop if needed.
+    Both models can retry stalled LM solves with active bounds.
+  - mask-aware M1 tries the saved location and the brightest owned voxel
   - Stage-A broadness/residual/lobe features remain diagnostic annotations;
     they do not decide whether M2 is attempted
   - compare the common-support fits with BIC:
@@ -22,11 +25,17 @@ Replication call is conservative. A (WalkID, TP) is marked
     use lateral separation when axial width is censored/unidentifiable
   - min(A1, A2) / max(A1, A2) >= --min_amp_ratio
   - both fitted centers stay in the owned support and away from crop bounds
+  - with --mask-aware-qc, neither center sticks to a mask face or has a
+    brighter competing signal from another cell in its 3x3 XY neighborhood
+  - with --mask-aware-qc, the same SE multiplier applies to both the main
+    separation gate and the optional lateral gate
   - neither width collapses to its lower numerical bound
   - both M1 and M2 converge with finite parameters and both M2 amplitudes > 0
   - when automatic null calibration is enabled, its per-TP pooled-null
     spatial wild-bootstrap q-value passes --auto_fdr_q
 
+Mask-aware negatives need independent support for M1 to serve as a single
+anchor. Ambiguous fits and calibration rejections carry no spot count.
 An intentional upper sigma_z cap is censoring, not a rejection condition.
 Replicate 1 can therefore retain its 3.5-slice stabilizer, while replicate 3
 uses --sigma_z_max 0 (no experimental cap; crop depth is the numerical guard).
@@ -317,6 +326,10 @@ AUTO_CALIBRATION_VERSION = 'auto-pooled-spatial-wild-bootstrap-v2'
 NCOLS_FLOAT = 41
 NCOLS_INT = 24
 
+# Subpixel optimizer tolerance, in detector pixels. This is a test for a
+# constrained solution at a voxel face, not a one-pixel exclusion band.
+MASK_FACE_EPS_PX = 1.e-4
+
 #: Status code for a locus whose two-spot answer is UNEVALUABLE because an M2
 #: component centre failed registered centre ownership under `--center-ownership
 #: strict`.  It must be its own code: the C backend's code 4 already means
@@ -330,8 +343,12 @@ NCOLS_INT = 24
 # module and compile the C backend to get it.
 from replication_status import (  # noqa: E402
     EVALUABLE_STATUSES,
+    LEGACY_EVALUABLE_STATUSES,
+    SINGLE_EVIDENCE_POLICY,
     STATUS_MAP,
     STATUS_OWNERSHIP_UNEVALUABLE,
+    STATUS_SUPPORTED_SINGLE,
+    STATUS_UNRESOLVED,
     fit2_converged,
     status_label,
 )
@@ -710,6 +727,8 @@ def _load_1spot_csv(path, require_z_gate=False):
                     'sigma_x': float(row['sigma_x']),
                     'amplitude': float(row['amplitude']),
                     'background': float(row['background']),
+                    'center_usable': (str(row['CenterOwnershipUsable']).strip()
+                                      if 'CenterOwnershipUsable' in row else None),
                 }
                 if require_z_gate:
                     fit.update({
@@ -784,6 +803,179 @@ def _owned_support(labels, cell_label, shell_nm, z_step_nm, xy_pixel_nm):
     return own | ((labels == 0) & (distance_nm <= shell_nm + 1e-9))
 
 
+def _separation_bounds(floats, axial_ok, cfg):
+    """Effective main and lateral lower bounds, shared by data and nulls."""
+    factor = cfg.get('se_correction_factor', 1.0)
+    xy = floats[34]
+    if factor <= 1:
+        return (floats[32] if axial_ok else xy), xy
+    corrected_xy = floats[19] - 1.96 * factor * floats[33]
+    main = floats[3] - 1.96 * factor * floats[31] if axial_ok else corrected_xy
+    return main, (corrected_xy if cfg.get('mask_aware_qc') else xy)
+
+
+def _spot_count(status, confirmed, in_range):
+    """Only a completed test in the call interval has a spot-count verdict."""
+    if (not in_range or status not in EVALUABLE_STATUSES
+            or bool(confirmed) != (status == 'confirmed')):
+        return ''
+    return 2 if confirmed else 1
+
+
+def _fit_start_mode(cfg):
+    """C batch mode for valid seeds, identical for real and bootstrap images."""
+    return 2 if cfg.get('mask_aware_qc') else 1
+
+
+MASK_AWARE_OPTIMIZER = 'bounded_recovery_v1'
+
+# Empirical guards for a visible single peak. These do not enter doublet
+# fitting or null calibration. Record the settings with each calibration.
+SINGLE_LIMITS = {
+    'min_amplitude_over_rms': 5.0,
+    'max_seed_offset_sigma': 0.5,
+    'max_xy_sigma_nm': 400.0,
+    'max_xy_aspect': 1.5,
+    'min_z_span_sigma': 3.0,
+    'max_secondary_ratio': 0.5,
+    'max_sse_gain': 0.20,
+    'max_lobe_amplitude_over_rms': 3.0,
+    'max_pinned_amplitude_over_rms': 2.0,
+    'max_pinned_sse_gain': 0.05,
+}
+
+
+def _single_fit_reason(f, b, cfg, seed, z_planes):
+    """Return a reason to abstain, or None if a compact peak is supported.
+
+    Correlated residuals can improve the two-component BIC even for a
+    single Gaussian. Check the actual strength of the competing component
+    and the fractional reduction in residual power. RMS here is the
+    one-spot residual scale on the common support, not a standard error.
+    """
+    limits = SINGLE_LIMITS
+    if b[0] not in (3, 4) or b[12] or b[13] or b[1] <= 0:
+        return 'fit_failure'
+    if b[3]:
+        # A physical candidate that subsequently fails a doublet gate
+        # cannot serve as evidence for one spot.
+        return 'unresolved_doublet_candidate'
+    if not (np.isfinite(f[2]) and np.isfinite(f[12])
+            and 0 < f[13] <= f[12] * (1.0 + 1e-6)):
+        return 'inconsistent_residuals'
+    if b[22] or b[23] or not (b[20] and b[21]):
+        return 'unreliable_comparison'
+    if seed.get('center_usable') not in (None, '1', 1):
+        return 'unusable_coordinate'
+    amp, sz, sy, sx = f[20:24]
+    if not (np.isfinite(f[20:24]).all() and amp > 0 and sz > MIN_SIGMA_Z
+            and min(sy, sx) > MIN_SIGMA_XY):
+        return 'invalid_m1'
+    rms = math.sqrt(f[12] / b[1])
+    if rms <= 0 or amp < limits['min_amplitude_over_rms'] * rms:
+        return 'weak_m1'
+    pixel = cfg.get('xy_pixel_nm', XY_PIXEL_NM)
+    if (max(sy, sx) * pixel > limits['max_xy_sigma_nm']
+            or max(sy, sx) > limits['max_xy_aspect'] * min(sy, sx)):
+        return 'broad_or_elongated_m1'
+    # Use the crop depth, never the user-specified sigma_z cap.
+    if not math.isfinite(z_planes) or z_planes - 1 < limits['min_z_span_sigma'] * sz:
+        return 'insufficient_z_span'
+    offset = math.hypot(
+        (seed['z'] - f[36]) / sz, (seed['y'] - f[37]) / sy,
+        (seed['x'] - f[38]) / sx)
+    if not math.isfinite(offset) or offset > limits['max_seed_offset_sigma']:
+        return 'unstable_m1_center'
+
+    if not (np.isfinite(f[4:6]).all() and min(f[4:6]) >= 0 and max(f[4:6]) > 0):
+        return 'unreliable_comparison'
+    secondary, primary = sorted(f[4:6])
+    gain = 1.0 - f[13] / f[12]
+    if (secondary >= primary * limits['max_secondary_ratio']
+            or gain > limits['max_sse_gain']):
+        return 'competing_component'
+    if b[8] and secondary > limits['max_lobe_amplitude_over_rms'] * rms:
+        return 'competing_lobe'
+    # A noise-sized component often runs to the crop edge. Only tolerate
+    # a pinned centre when the additional fit explains very little.
+    if b[10] and (secondary > limits['max_pinned_amplitude_over_rms'] * rms
+                  or gain > limits['max_pinned_sse_gain']):
+        return 'unreliable_comparison'
+    return None
+
+
+def _single_evidence(f, b, cfg, seed, image, labels, owner, n_cells, *, z_planes=None):
+    """One resolved spot at the imaging scale, with no copy-number claim."""
+    if z_planes is None:
+        z_planes = f[35] if cfg.get('sigma_z_max', 0) <= 0 else image.shape[0]
+    reason = _single_fit_reason(f, b, cfg, seed, z_planes)
+    if reason:
+        return STATUS_UNRESOLVED, reason
+    centers = [(seed['z'], seed['y'], seed['x']), f[36:39]]
+    edge, neighbor = _mask_evidence(image, labels, owner, centers, n_cells)
+    if edge or neighbor:
+        return STATUS_UNRESOLVED, 'ambiguous_m1_ownership'
+    return STATUS_SUPPORTED_SINGLE, 'compact_single'
+
+
+def _mask_evidence(image, labels, owner, centers, n_cells):
+    """Check fitted ZYX centers against the actual support in the raw frame.
+
+    Test the opposite side of a half-pixel face only when the coordinate
+    touches that face. Independently check the local 3x3 lateral peak in the
+    same plane. A brighter adjacent cell makes attribution ambiguous.
+    The inactive z-gate sentinel (n_cells + 1) is never a competing cell.
+    """
+    edge = neighbor = False
+    for center in centers:
+        if not all(math.isfinite(v) for v in center):
+            return True, neighbor
+        voxel = [math.floor(v + 0.5) for v in center]
+        if (any(i < 0 or i >= n for i, n in zip(voxel, labels.shape))
+                or labels[tuple(voxel)] != owner):
+            return True, neighbor
+        for axis, value in enumerate(center):
+            delta = value - voxel[axis]
+            if abs(delta) >= 0.5 - MASK_FACE_EPS_PX:
+                across = voxel.copy()
+                across[axis] += 1 if delta > 0 else -1
+                if (not 0 <= across[axis] < labels.shape[axis]
+                        or labels[tuple(across)] != owner):
+                    edge = True
+        z, y, x = voxel
+        window = (z, slice(max(0, y-1), y+2), slice(max(0, x-1), x+2))
+        region = labels[window]
+        other = (region != owner) & (region > 0) & (region <= n_cells)
+        if other.any():
+            values = image[window]
+            if values[other].max() > values[region == owner].max():
+                neighbor = True
+    return edge, neighbor
+
+
+def _post_fit_checks(floats, ints, cfg, require_two_lobe, image, labels,
+                     owner, n_cells, x_offset=0):
+    """Return the same physical decision for real and packed bootstrap fits."""
+    main, xy = _separation_bounds(floats, bool(ints[19]), cfg)
+    if not ints[3] or (require_two_lobe and not ints[8]):
+        return 'fit', main, xy, None
+    flags = None
+    if cfg.get('mask_aware_qc'):
+        # Check attribution before applying the extra separation cuts. A
+        # clipped M2 fit must not become a single anchor by failing a cut.
+        centers = [(floats[i], floats[i+1], floats[i+2] - x_offset)
+                   for i in (24, 27)]
+        flags = _mask_evidence(image, labels, owner, centers, n_cells)
+        if any(flags):
+            return 'ownership', main, xy, flags
+    min_xy = cfg['min_spot_sep_xy_nm']
+    if min_xy > 0 and not (np.isfinite(xy) and xy >= min_xy):
+        return 'xy', main, xy, flags
+    if not (np.isfinite(main) and main >= cfg['min_spot_sep_nm']):
+        return 'separation', main, xy, flags
+    return 'pass', main, xy, flags
+
+
 def _mammen_weights(rng, n_blocks):
     """Draw mean-zero, unit-variance Mammen multipliers for spatial blocks."""
     sqrt5 = math.sqrt(5.0)
@@ -832,6 +1024,9 @@ def _prepare_auto_null_candidate(image, masks, bbox, row, cfg, args, tp_index):
 
     return {
         'row': row,
+        'labels': labels,
+        'raw': raw,
+        'owner': cell_label,
         'model': model,
         'residual': residual,
         'own': own,
@@ -854,7 +1049,7 @@ def _score_pooled_null_batch(cases, states, cfg, args):
     sim_image = np.zeros((max_z, max_y, tiled_nx), dtype=np.float64)
     sim_labels = np.zeros(sim_image.shape, dtype=np.int32)
     sim_bboxes = np.zeros((batch_size, 6), dtype=np.int32)
-    sim_has_fit1 = np.ones(batch_size, dtype=np.int32)
+    sim_has_fit1 = np.full(batch_size, _fit_start_mode(cfg), dtype=np.int32)
     sim_fit1 = np.zeros((batch_size, 8), dtype=np.float64)
     x_offset = 0
 
@@ -865,6 +1060,11 @@ def _score_pooled_null_batch(cases, states, cfg, args):
         simulated = np.maximum(
             0.0, state['model']
             + state['residual'] * weights[state['block_ids']])
+        # The null resamples this cell only. Keep any neighboring signals at
+        # their observed values for the same cross-label peak check as in data.
+        if cfg.get('mask_aware_qc'):
+            other = state['other']
+            simulated[other] = state['raw'][other]
         sim_image[:shape[0], :shape[1], x_slice] = simulated
         case_labels = sim_labels[:shape[0], :shape[1], x_slice]
         case_labels[state['own']] = case_index + 1
@@ -918,20 +1118,13 @@ def _score_pooled_null_batch(cases, states, cfg, args):
             case_index * NCOLS_INT:(case_index + 1) * NCOLS_INT]
         floats = out_floats[
             case_index * NCOLS_FLOAT:(case_index + 1) * NCOLS_FLOAT]
-        passed = int(ints[3]) == 1
-        if args.require_two_lobe_for_confirmation:
-            passed = passed and int(ints[8]) == 1
-        if cfg['min_spot_sep_xy_nm'] > 0:
-            passed = (passed and np.isfinite(floats[34])
-                      and floats[34] >= cfg['min_spot_sep_xy_nm'])
-        if passed and cfg.get('se_correction_factor', 1.0) > 1.0:
-            axial_ok = int(ints[19]) == 1
-            sep = floats[3] if axial_ok else floats[19]
-            se = floats[31] if axial_ok else floats[33]
-            if not (np.isfinite(sep) and np.isfinite(se)
-                    and sep - 1.96 * se * cfg['se_correction_factor']
-                    >= cfg['min_spot_sep_nm']):
-                passed = False
+        state = states[candidate_index]
+        _, z1, _, y1, x0, x1 = sim_bboxes[case_index]
+        decision, _, _, _ = _post_fit_checks(
+            floats, ints, cfg, args.require_two_lobe_for_confirmation,
+            sim_image[:z1+1, :y1+1, x0:x1+1], state['labels'], state['owner'],
+            state['n_cells'], x_offset=x0)
+        passed = decision == 'pass'
         score = float(floats[2]) if passed and np.isfinite(floats[2]) else -np.inf
         results.append((candidate_index, score,
                         int(ints[0] in (5, 6, 7, 8, 9))))
@@ -989,6 +1182,8 @@ def _auto_calibrate_candidates(image, masks, bboxes, candidates, cfg, args,
             image, masks, bboxes[int(row['WalkID'])], row, cfg, args, tp_index)
         for row in candidates
     ]
+    for state in states:
+        state['n_cells'] = len(bboxes)
     observed = np.asarray(
         [float(row['delta_BIC']) for row in candidates], dtype=np.float64)
     null_scores = np.empty((len(candidates), 0), dtype=np.float64)
@@ -1056,6 +1251,7 @@ def run(args):
         args.z_gate_path = None
     if not hasattr(args, 'z_gate_failure_policy'):
         args.z_gate_failure_policy = 'quarantine'
+    mask_aware = getattr(args, 'mask_aware_qc', False)
     cfg = dict(
         sigma_xy_broad=args.sigma_xy_broad,
         sigma_z_broad=args.sigma_z_broad,
@@ -1075,9 +1271,16 @@ def run(args):
         se_correction_factor=getattr(args, 'se_correction_factor', 1.0),
     )
 
+    if mask_aware:
+        cfg.update(mask_aware_qc=True, mask_face_eps_px=MASK_FACE_EPS_PX,
+                   neighbor_peak_window_xy_px=3)
     print('=' * 72)
     print(f'Replication QC (pad_xy={args.pad_xy}, pad_z={args.pad_z})')
     print('=' * 72)
+    if mask_aware:
+        print(f'[replication_qc] {SINGLE_EVIDENCE_POLICY} identifies one visible '
+              'peak. Close pairs may look single. Check unresolved counts '
+              'before interpreting replication, salvage or theta results.')
     print(f'Stage A triggers (OR): sigma_xy>{cfg["sigma_xy_broad"]} px, '
           f'resid_score>{cfg["resid_score_thresh"]}, '
           f'lobe sep>={cfg["min_lobe_sep_px"]} px & '
@@ -1096,6 +1299,11 @@ def run(args):
          else f'spot_sep_95pct_LCB>={cfg["min_spot_sep_nm"]:.0f} nm'),
         f'amp_ratio>={cfg["min_amp_ratio"]}',
     ]
+    if mask_aware:
+        stage_b_active.append('mask face and neighboring peak checks')
+        if cfg['min_spot_sep_xy_nm'] > 0:
+            stage_b_active.append(f'XY LCB>={cfg["min_spot_sep_xy_nm"]:g} nm '
+                                  f'(SE*{cfg["se_correction_factor"]:g})')
     if cfg['min_amp_recovery'] > 0:
         stage_b_active.append(f'amp_recovery>={cfg["min_amp_recovery"]}')
     if cfg['min_peak_support_c2'] > 0:
@@ -1319,7 +1527,7 @@ def run(args):
     # have different SNR characteristics and can fire spurious 2-spot fits.
     call_start_0 = args.replication_tp_start
     call_end_0 = args.replication_tp_end
-    excluded = set(args.exclude_tp)
+    excluded = set(getattr(args, 'exclude_tp', ()))
     arm_a, arm_b = build_replichores(
         args.ori_tp, args.ter_tp, call_start_0, call_end_0, excluded)
     print(f'Replication-call TP range (1-based, inclusive): '
@@ -1421,7 +1629,7 @@ def run(args):
                     f, gate_tp, gate_axis, tp_name, c)
                 if not bool(gate_tp['evaluable'][gate_axis]):
                     continue
-            has_fit1[c] = 1
+            has_fit1[c] = _fit_start_mode(cfg)
             base = c * 8
             fit1_arr[base + 0] = f['amplitude']
             fit1_arr[base + 1] = f['z']
@@ -1475,7 +1683,7 @@ def run(args):
         n_stage_b_attempted = n_stage_b_failed = 0
         n_overridden_two_lobe = 0   # confirmations reverted by --require_two_lobe_for_confirmation
         n_overridden_out_of_range = 0  # confirmations zeroed because TP outside call range
-        n_ownership_unevaluable = 0  # loci made unevaluable by strict two-spot ownership
+        n_ownership_unevaluable = 0
         n_overridden_xy_sep = 0     # confirmations zeroed by --min_spot_sep_xy_nm gate
         n_pinned_double_fit = 0     # diagnostic: 2-spot fits that pinned but pass thresholds
         n_merged_mask_suspect = 0   # stricter subset: pinned_double_fit + center-pinned + oversized mask
@@ -1499,6 +1707,9 @@ def run(args):
                     'n_voxels': int(tp_label_counts[c + 1]),
                     'replication_suspect': 0,
                     'replication_confirmed': 0,
+                    **({'replication_physical_pass': 0,
+                        'single_evidence_policy': SINGLE_EVIDENCE_POLICY,
+                        'spot_evidence_reason': 'z_gate_unevaluable'} if mask_aware else {}),
                     'auto_null_tested': 0,
                     'auto_null_reps': 0,
                     'pinned_double_fit_suspect': 0,
@@ -1533,55 +1744,27 @@ def run(args):
             confirmed_flag = int(out_ints[base_i + 3])
             two_lobe_flag  = int(out_ints[base_i + 8])
 
-            # Optional stricter confirmation: require the Stage A two-lobe
-            # residual flag. Overrides must happen BEFORE we bump the
-            # status_totals / status-column so the CSV/summary stay consistent.
-            if (args.require_two_lobe_for_confirmation
-                    and confirmed_flag == 1 and two_lobe_flag == 0):
-                confirmed_flag = 0
-                status_code = 3   # tested_not_confirmed
-                n_overridden_two_lobe += 1
-
-            # Optional lateral-separation gate. NOTE: this thresholds the 95%
-            # LOWER CONFIDENCE BOUND on the lateral separation (float 34,
-            # spot_sep_xy_lcb_nm), not the raw fitted spot_sep_xy_nm -- the
-            # same conservative convention as the 3D --min_spot_sep_nm gate.
-            # The 3D separation folds in the axial component, which is
-            # unreliable on these thin (~10-14 slice) stacks where the z fit is
-            # frequently unidentifiable; gating on the lateral component
-            # rejects splits that "separate" only in z.
-            # Default 0 disables this (no behaviour change).
-            if (cfg['min_spot_sep_xy_nm'] > 0
-                    and confirmed_flag == 1):
-                sep_xy_lcb = out_floats[base_f + 34]
-                if not (np.isfinite(sep_xy_lcb)
-                        and sep_xy_lcb >= cfg['min_spot_sep_xy_nm']):
-                    confirmed_flag = 0
-                    status_code = 3   # tested_not_confirmed
-                    n_overridden_xy_sep += 1
-
-            if (cfg.get('se_correction_factor', 1.0) > 1.0
-                    and confirmed_flag == 1):
-                axial_ok = int(out_ints[base_i + 19]) == 1
-                _sep = out_floats[base_f + 3] if axial_ok else out_floats[base_f + 19]
-                _se = out_floats[base_f + 31] if axial_ok else out_floats[base_f + 33]
-                if not (np.isfinite(_sep) and np.isfinite(_se)
-                        and _sep - 1.96 * _se * cfg['se_correction_factor']
-                        >= cfg['min_spot_sep_nm']):
-                    confirmed_flag = 0
-                    status_code = 3
-
-            # --- strict two-spot ownership -------------------------------
-            # Both M2 component centres must lie in THIS cell's own registered
-            # support, evaluated against the same effective mask the fit used and
-            # with the same nearest-voxel rule as one-spot ownership. A component
-            # in background or in another active label makes the locus
-            # UNEVALUABLE: it is not a confirmed multispot, and it is NOT counted
-            # as negative evidence either. The physical background shell remains
-            # available for background ESTIMATION -- it never becomes legal
-            # spot-centre territory.
+            decision, main_lcb, xy_lcb, mask_flags = _post_fit_checks(
+                out_floats[base_f:base_f + NCOLS_FLOAT],
+                out_ints[base_i:base_i + NCOLS_INT], cfg,
+                args.require_two_lobe_for_confirmation, img, tp_masks, c+1,
+                n_cells)
             ownership_unevaluable = 0
             ownership_reason = ''
+            if confirmed_flag and decision != 'pass':
+                confirmed_flag = 0
+                status_code = 3
+                n_overridden_two_lobe += int(decision == 'fit')
+                n_overridden_xy_sep += int(decision == 'xy')
+                if decision == 'ownership':
+                    # Ambiguous attribution is neither a doublet nor a single
+                    # that could anchor a neighboring salvage decision.
+                    status_code = STATUS_OWNERSHIP_UNEVALUABLE
+                    ownership_unevaluable = 1
+                    ownership_reason = ('m2_mask_edge' if mask_flags[0]
+                                        else 'm2_neighbor_peak')
+                    n_ownership_unevaluable += 1
+
             if (getattr(args, 'center_ownership', 'allow') == 'strict'
                     and confirmed_flag == 1 and _own is not None):
                 for _tag, _off in (('c1', 24), ('c2', 27)):
@@ -1592,15 +1775,14 @@ def run(args):
                         out_floats[base_f + _off + 2])
                     if _cat not in _own.PASSING:
                         confirmed_flag = 0
-                        # Its own status: NOT 4 (which the backend already uses
-                        # for `confirmed`) and NOT 3 (`tested_not_confirmed`,
-                        # which is positive evidence of a single spot).
+                        # Attribution ambiguity remains separate from the fit.
                         status_code = STATUS_OWNERSHIP_UNEVALUABLE
                         ownership_unevaluable = 1
                         ownership_reason = f'm2_{_tag}_{_cat}'
                         n_ownership_unevaluable += 1
                         break
 
+            physical_pass = confirmed_flag
             # TP-range gate for the walk-level call: zero out confirmations
             # outside [call_start_0, call_end_0]. Stage A+B already ran (the
             # numeric metrics are still in the row for inspection); only the
@@ -1610,6 +1792,15 @@ def run(args):
                 status_code = 3   # tested_not_confirmed
                 n_overridden_out_of_range += 1
 
+            evidence_reason = status_label(status_code)
+            if mask_aware and not tp_in_call_range:
+                evidence_reason = 'outside_panel'
+            elif mask_aware and status_code == 3:
+                status_code, evidence_reason = _single_evidence(
+                    out_floats[base_f:base_f + NCOLS_FLOAT],
+                    out_ints[base_i:base_i + NCOLS_INT], cfg,
+                    fits1[(tp_name, c)], img, tp_masks, c+1, n_cells,
+                    z_planes=int(tp_bboxes[c, 1] - tp_bboxes[c, 0] + 1))
             status_totals[status_code] += 1
             if suspect_flag: n_suspect += 1
             if confirmed_flag: n_confirmed += 1
@@ -1619,7 +1810,8 @@ def run(args):
             if int(out_ints[base_i + 7]): n_resid += 1
             if two_lobe_flag: n_two_lobe += 1
             # M2 is attempted for every row whose common-support M1 converges.
-            if status_code in (3, 4, 5, 6, 7, STATUS_OWNERSHIP_UNEVALUABLE):
+            if status_code in (3, 4, 5, 6, 7, STATUS_OWNERSHIP_UNEVALUABLE,
+                               STATUS_SUPPORTED_SINGLE, STATUS_UNRESOLVED):
                 n_stage_b_attempted += 1
                 if status_code in (5, 6, 7):
                     n_stage_b_failed += 1
@@ -1718,6 +1910,10 @@ def run(args):
             if merged_mask_suspect:
                 n_merged_mask_suspect += 1
 
+            status = status_label(status_code)
+            n_spots = 2 if confirmed_flag else 1
+            if mask_aware:
+                n_spots = _spot_count(status, confirmed_flag, tp_in_call_range)
             row = {
                 'schema_version': REPLICATION_QC_SCHEMA,
                 'calibration_version': args.calibration_version,
@@ -1738,7 +1934,7 @@ def run(args):
                 'in_call_range':             int(tp_in_call_range),
                 'ownership_unevaluable':     ownership_unevaluable,
                 'ownership_failure_reason':  ownership_reason,
-                'n_spots_best': 2 if confirmed_flag else 1,
+                'n_spots_best': n_spots,
                 'BIC_1':          _float(0),
                 'BIC_2':          _float(1),
                 'delta_BIC':      _float(2),
@@ -1801,8 +1997,18 @@ def run(args):
                 'fit2_center2_supported': int(out_ints[base_i + 21]),
                 'fit2_lower_width_pinned': int(out_ints[base_i + 22]),
                 'fit2_xy_upper_pinned': int(out_ints[base_i + 23]),
-                'status': status_label(status_code),
+                'status': status,
             }
+            if mask_aware:
+                row.update({
+                    'single_evidence_policy': SINGLE_EVIDENCE_POLICY,
+                    'spot_evidence_reason': evidence_reason,
+                    'fit2_mask_edge': int(mask_flags[0]) if mask_flags else '',
+                    'fit2_neighbor_peak': int(mask_flags[1]) if mask_flags else '',
+                    'spot_sep_gate_lcb_nm': float(main_lcb) if np.isfinite(main_lcb) else '',
+                    'spot_sep_xy_gate_lcb_nm': float(xy_lcb) if np.isfinite(xy_lcb) else '',
+                    'replication_physical_pass': physical_pass,
+                })
             if gate_axis is not None:
                 row.update({
                     'z_gate_status': _gate_status_text(
@@ -1859,10 +2065,13 @@ def run(args):
                 row['auto_null_reps'] = int(result['replicates'])
                 if not passed:
                     row['replication_confirmed'] = 0
-                    row['n_spots_best'] = 1
-                    row['status'] = 'tested_not_confirmed'
+                    rejected_code = STATUS_UNRESOLVED if mask_aware else 3
+                    row['n_spots_best'] = '' if mask_aware else 1
+                    row['status'] = status_label(rejected_code)
+                    if mask_aware:
+                        row['spot_evidence_reason'] = 'calibration_rejected'
                     status_totals[4] -= 1
-                    status_totals[3] += 1
+                    status_totals[rejected_code] += 1
                     auto_rejected += 1
                 candidate_report.append({
                     'WalkID': int(row['WalkID']),
@@ -1918,6 +2127,8 @@ def run(args):
                             if not tp_in_call_range else '')
         xy_sep_str = (f', xy_sep_overrides={n_overridden_xy_sep}'
                       if cfg['min_spot_sep_xy_nm'] > 0 else '')
+        ownership_str = (f', ownership_unevaluable={n_ownership_unevaluable}'
+                         if mask_aware else '')
         auto_str = (f', auto_null_rejected={auto_rejected}'
                     if args.auto_null_bootstrap_reps > 0 else '')
         gate_str = (f', z_gate_unevaluable={n_gate_unevaluable}'
@@ -1928,7 +2139,7 @@ def run(args):
               f'(xy={n_sigma_xy}, z*={n_sigma_z}, resid={n_resid}, lobe={n_two_lobe}), '
               f'stageB={n_stage_b_attempted} (fail={n_stage_b_failed}), '
               f'confirmed={n_confirmed}{override_str}{out_of_range_str}'
-              f'{xy_sep_str}{auto_str}, '
+              f'{xy_sep_str}{ownership_str}{auto_str}, '
               f'pinned_double_fit={n_pinned_double_fit}, '
               f'merged_mask={n_merged_mask_suspect}, '
               f'mean_dBIC={dbic_mean:.1f}, '
@@ -2006,6 +2217,12 @@ def run(args):
         'fit2_xy_upper_pinned',
         'status',
     ]
+    if mask_aware:
+        fieldnames[-1:-1] = [
+            'fit2_mask_edge', 'fit2_neighbor_peak', 'spot_sep_gate_lcb_nm',
+            'spot_sep_xy_gate_lcb_nm', 'replication_physical_pass',
+            'single_evidence_policy', 'spot_evidence_reason',
+        ]
     if z_support is not None:
         fieldnames[-1:-1] = [
             'z_gate_status', 'z_gate_fallback', 'z_gate_min', 'z_gate_max',
@@ -2055,6 +2272,12 @@ def run(args):
             },
             'model_policy': {
                 **cfg,
+                'm1_start_policy': ('saved_and_brightest_owned' if mask_aware else 'saved'),
+                'm2_retry_policy': ('residual_projection_then_spatial_search'
+                                    if mask_aware else 'none'),
+                **({'optimizer': MASK_AWARE_OPTIMIZER} if mask_aware else {}),
+                'single_evidence_policy': (SINGLE_EVIDENCE_POLICY if mask_aware else 'legacy'),
+                **({'single_evidence_limits': SINGLE_LIMITS} if mask_aware else {}),
                 'segmentation_mode': args.segmentation_mode,
                 'require_two_lobe_for_confirmation':
                     bool(args.require_two_lobe_for_confirmation),
@@ -2084,8 +2307,7 @@ def run(args):
         print(f'Wrote {auto_json}')
 
     # --- Per-walk biological hierarchy summary ---
-    # A confirmed two-spot is evidence that sister copies of one locus are
-    # spatially resolved; it is not a direct measurement of DNA synthesis.
+    # Two fitted foci alone cannot establish their biological origin.
     # Missing/failed loci remain unevaluable rather than being converted into
     # negative one-spot evidence.
     summary_start_0 = args.replication_tp_start
@@ -2112,7 +2334,7 @@ def run(args):
         if summary_start_0 <= tp_i <= summary_end_0 and tp_i not in excluded:
             rows_by_walk[wid].append(row)
 
-    evaluable_statuses = EVALUABLE_STATUSES
+    evaluable_statuses = EVALUABLE_STATUSES if mask_aware else LEGACY_EVALUABLE_STATUSES
     walk_summaries = []
     state_counts = defaultdict(int)
     for wid in range(n_cells):
@@ -2561,6 +2783,10 @@ def _parse_args():
                    help='Call: minimum min(A1,A2)/max(A1,A2). Default '
                         'tightened 0.2 -> 0.3 on 2026-04-23. '
                         '(default: %(default)s)')
+    p.add_argument('--mask-aware-qc', action='store_true',
+                   help='Check both centers against their actual masks, test '
+                        'neighboring peaks and scale the XY lower bound by '
+                        '--se_correction_factor. Enabled by pipeline.py.')
     p.add_argument('--min_spot_sep_xy_nm', type=float, default=0.0,
                    help='Optional confirm gate: require the 95%% lower '
                         'confidence bound on LATERAL spot separation (nm) to clear this, in '
@@ -2751,6 +2977,13 @@ def _parse_args():
             or not 0 <= args.min_peak_support_c2 <= 1
             or not 0 <= args.min_resid_core_frac <= 1):
         p.error('replication-QC thresholds contain an invalid gate value')
+    if args.mask_aware_qc:
+        if not math.isfinite(args.se_correction_factor) or args.se_correction_factor < 1:
+            p.error('--se_correction_factor must be finite and >= 1')
+        if args.pad_xy < 1:
+            p.error('--mask-aware-qc requires --pad_xy >= 1 for adjacent pixels')
+        if args.calibration_config:
+            p.error('Legacy threshold calibrations do not cover --mask-aware-qc')
     args = _apply_calibration_config(args, p)
     if args.auto_null_bootstrap_reps > 0:
         if args.calibration_config:
@@ -2758,6 +2991,9 @@ def _parse_args():
                 f'{args.calibration_version}+{AUTO_CALIBRATION_VERSION}')
         else:
             args.calibration_version = AUTO_CALIBRATION_VERSION
+    if args.mask_aware_qc:
+        args.calibration_version += (
+            '+mask-aware-v2+' + SINGLE_EVIDENCE_POLICY + '+' + MASK_AWARE_OPTIMIZER)
     return args
 
 

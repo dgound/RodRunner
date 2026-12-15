@@ -3,7 +3,7 @@
  * Called from replication_qc.py via ctypes.
  *
  * The batch path performs a common-support model comparison:
- *   fit_1spot()         - refit M1 using the saved localization as its seed
+ *   fit_1spot()         - refit M1 from the localization and an owned peak
  *   stage_a_and_sse1()  - residual diagnostics from the refitted M1
  *   fit_2spot()         - Levenberg-Marquardt fit of the constrained 2-spot
  *                         model (shared sigma_{z,y,x} and background, separate
@@ -242,6 +242,74 @@ static int solve_linear(const double *a, const double *b, int n, double *x)
     return 1;
 }
 
+/* On a retry, solve the damped normal equations conditional on the
+ * displacements blocked by active bounds. Clamping an unconstrained step
+ * alone can repeatedly stall the other parameters at a clipped peak. */
+static int bounded_step(double *a, const double *rhs, int n,
+                        const double *p, const double *lo, const double *hi,
+                        const double *Z, const double *Y, const double *X,
+                        int n_vox, double *dp)
+{
+    double b[NPAR];
+    int fixed[NPAR] = {0};
+    const int centers = n == NPAR1 ? 1 : 2;
+    memcpy(b, rhs, n*sizeof(double));
+    for (int i = 0; i < n; ++i) {
+        /* A zero Jacobian column (e.g. the location of a zero-amplitude
+         * component) supplies no direction on this iteration. */
+        if (a[i*n+i] == 0.0 || (p[i] == lo[i] && b[i] <= 0.0)
+                            || (p[i] == hi[i] && b[i] >= 0.0))
+            fixed[i] = 1;
+        dp[i] = 0.0;
+    }
+    for (int pass = 0; pass <= n; ++pass) {
+        for (int i = 0; i < n; ++i) {
+            if (!fixed[i]) continue;
+            /* Eliminate this known displacement from the remaining rows.
+             * This also keeps the fixed steps exact during pivoting. */
+            for (int j = 0; j < n; ++j) {
+                if (fixed[j]) continue;
+                b[j] -= a[j*n+i] * dp[i];
+                a[j*n+i] = 0.0;
+            }
+            memset(a+i*n, 0, n*sizeof(double));
+            a[i*n+i] = 1.0;
+            b[i] = dp[i];
+        }
+        if (!solve_linear(a, b, n, dp)) return 0;
+        int changed = 0;
+        for (int i = 0; i < n; ++i) {
+            if (!isfinite(dp[i])) return 0;
+            if (fixed[i]) continue;
+            double next = p[i] + dp[i];
+            if (next < lo[i] || next > hi[i]) {
+                dp[i] = (next < lo[i] ? lo[i] : hi[i]) - p[i];
+                fixed[i] = changed = 1;
+            }
+        }
+        if (changed) continue;
+        for (int k = centers; k < 4*centers; k += 3) {
+            if (center_supported(p[k]+dp[k], p[k+1]+dp[k+1], p[k+2]+dp[k+2],
+                                 Z, Y, X, n_vox)) continue;
+            /* If a step hits a mask edge, allow motion along that edge.
+             * The objective still enforces exact support for every trial. */
+            for (int i = k; i < k+3; ++i) {
+                if (fixed[i] || lround(p[i]+dp[i]) == lround(p[i])) continue;
+                double near[3] = {p[k], p[k+1], p[k+2]};
+                double sign = copysign(1.0, dp[i]);
+                near[i-k] = lround(p[i]) + sign;
+                if (center_supported(near[0], near[1], near[2], Z, Y, X, n_vox))
+                    continue;
+                double face = lround(p[i]) + sign*0.5;
+                dp[i] = nextafter(face, p[i]) - p[i];
+                fixed[i] = changed = 1;
+            }
+        }
+        if (!changed) return 1;
+    }
+    return 0;
+}
+
 static int invert_matrix(const double *a, int n, double *inv)
 {
     double aug[NPAR][2 * NPAR];
@@ -292,11 +360,11 @@ static double chi2_1spot(const double *p,
     return chi2;
 }
 
-int fit_1spot(
+static int fit_1spot_impl(
     const double *obs, const double *Z, const double *Y, const double *X,
     int n_vox,
     const double *p0, const double *lo, const double *hi,
-    int max_iter,
+    int max_iter, int bounded,
     double *out_params, double *out_sse, int *out_nfev)
 {
     if (n_vox < NPAR1 + 1) return -1;
@@ -340,7 +408,9 @@ int fit_1spot(
         memcpy(a, jtj, sizeof(a));
         for (int i = 0; i < NPAR1; i++) a[i*NPAR1+i] *= (1.0 + lambda);
         double dp[NPAR1];
-        if (!solve_linear(a, jtr, NPAR1, dp)) {
+        int solved = bounded ? bounded_step(a, jtr, NPAR1, p, lo, hi, Z, Y, X, n_vox, dp)
+                             : solve_linear(a, jtr, NPAR1, dp);
+        if (!solved) {
             lambda *= 10.0;
             if (lambda > 1e10) break;
             continue;
@@ -376,6 +446,15 @@ int fit_1spot(
     *out_sse = chi2;
     *out_nfev = nfev;
     return converged ? 0 : 1;
+}
+
+int fit_1spot(
+    const double *obs, const double *Z, const double *Y, const double *X,
+    int n_vox, const double *p0, const double *lo, const double *hi,
+    int max_iter, double *out_params, double *out_sse, int *out_nfev)
+{
+    return fit_1spot_impl(obs, Z, Y, X, n_vox, p0, lo, hi, max_iter, 0,
+                          out_params, out_sse, out_nfev);
 }
 
 static int fit2_uncertainty(
@@ -450,12 +529,12 @@ static int fit2_uncertainty(
 /*
  * 2-spot Levenberg-Marquardt fit with bounds projection. Analytic Jacobian.
  */
-int fit_2spot(
+static int fit_2spot_impl(
     const double *obs, const double *Z, const double *Y, const double *X,
     int n_vox,
     const double *p0,
     const double *lo, const double *hi,
-    int max_iter,
+    int max_iter, int bounded,
     double *out_params,
     double *out_sse,
     int *out_pinned,
@@ -537,7 +616,9 @@ int fit_2spot(
         }
 
         double dp[NPAR];
-        if (!solve_linear(Ad, bd, NPAR, dp)) {
+        int solved = bounded ? bounded_step(Ad, bd, NPAR, p, lo, hi, Z, Y, X, n_vox, dp)
+                             : solve_linear(Ad, bd, NPAR, dp);
+        if (!solved) {
             lambda *= 10.0;
             if (lambda > 1e10) break;
             continue;
@@ -599,6 +680,16 @@ int fit_2spot(
     *out_pinned = pinned;
     *out_nfev   = nfev;
     return converged ? 0 : 1;
+}
+
+int fit_2spot(
+    const double *obs, const double *Z, const double *Y, const double *X,
+    int n_vox, const double *p0, const double *lo, const double *hi,
+    int max_iter, double *out_params, double *out_sse, int *out_pinned,
+    int *out_nfev)
+{
+    return fit_2spot_impl(obs, Z, Y, X, n_vox, p0, lo, hi, max_iter, 0,
+                          out_params, out_sse, out_pinned, out_nfev);
 }
 
 
@@ -703,7 +794,7 @@ int fit_2spot(
 #define STATUS_NOT_SUSPECT          2
 #define STATUS_TESTED_NOT_CONFIRMED 3
 #define STATUS_CONFIRMED            4
-#define STATUS_2SPOT_FAIL_NONCONV   5  /* fit_2spot returned 1 (max_iter) */
+#define STATUS_2SPOT_FAIL_NONCONV   5  /* no usable converged M2 start */
 #define STATUS_2SPOT_FAIL_NONFINITE 6  /* fit_2spot returned 2             */
 #define STATUS_2SPOT_FAIL_INVALID   7  /* fit_2spot returned -1 (bad input)*/
 #define STATUS_1SPOT_FAIL_NONCONV   8
@@ -930,13 +1021,72 @@ static void residual_seed_centers(
 }
 
 
+/* The two highest residual voxels can be adjacent, or both projections
+ * can be nonpositive. Search across the crop only when those starts fail.
+ * Keep one positive residual maximum per spatial bin (bounded work instead
+ * of comparing every pair of voxels). Rank by the exact decrease in SSE
+ * for adding a nonnegative Gaussian while leaving M1 intact. */
+static int projection_seeds(const double *obs, const double *Z,
+                            const double *Y, const double *X, int n,
+                            const double *m1, const double *lo, const double *hi,
+                            double *residual, double seeds[2][4])
+{
+    enum { SIDE = 4, BINS = SIDE*SIDE*SIDE };
+    int peak[BINS];
+    for (int i = 0; i < BINS; ++i) peak[i] = -1;
+    for (int j = 0; j < n; ++j) {
+        double model = gauss3d(m1[0], m1[1], m1[2], m1[3], m1[4], m1[5], m1[6],
+                               Z[j], Y[j], X[j]) + m1[7];
+        residual[j] = obs[j] - model;
+        if (residual[j] <= 0.0) continue;
+        /* Use the same minimum seed offset as residual_seed_centers. */
+        if (sqr(Z[j]-m1[1]) + sqr(Y[j]-m1[2]) + sqr(X[j]-m1[3]) < 1.0)
+            continue;
+        double pos[3] = {Z[j], Y[j], X[j]};
+        int bin = 0;
+        for (int k = 0; k < 3; ++k) {
+            int i = k+2;  /* M2 bounds for the first center */
+            bin = bin*SIDE + (int)(SIDE*(pos[k]-lo[i])/(hi[i]-lo[i]+1.0));
+        }
+        if (peak[bin] < 0 || residual[j] > residual[peak[bin]]) peak[bin] = j;
+    }
+    int count = 0;
+    double best[2] = {0.0, 0.0};
+    for (int i = 0; i < BINS; ++i) {
+        int j = peak[i];
+        if (j < 0) continue;
+        double dot = 0.0, norm2 = 0.0;
+        for (int k = 0; k < n; ++k) {
+            double unit = gauss3d(1.0, Z[j], Y[j], X[j], m1[4], m1[5], m1[6],
+                                  Z[k], Y[k], X[k]);
+            dot += residual[k]*unit;
+            norm2 += unit*unit;
+        }
+        if (!(dot > 0.0 && norm2 > 0.0)) continue;
+        double gain = dot*dot/norm2;
+        if (gain <= best[1]) continue;
+        int slot = gain > best[0] ? 0 : 1;
+        if (slot == 0 && count) {
+            best[1] = best[0];
+            memcpy(seeds[1], seeds[0], sizeof(seeds[0]));
+        }
+        best[slot] = gain;
+        seeds[slot][0] = Z[j];
+        seeds[slot][1] = Y[j];
+        seeds[slot][2] = X[j];
+        seeds[slot][3] = dot/norm2;
+        if (count < 2) ++count;
+    }
+    return count;
+}
+
 void batch_replication_qc(
     const double *image,
     const int    *mask_labels,
     int nz, int ny, int nx,
 
     const int    *bboxes,     /* [n_cells * 6] */
-    const int    *has_fit1,   /* [n_cells]     */
+    const int    *has_fit1,   /* [n_cells] 0 absent, 1 legacy, 2 multistart */
     const double *fit1,       /* [n_cells * 8] amp,cz,cy,cx,sz,sy,sx,bg */
     int n_cells,
 
@@ -998,6 +1148,7 @@ void batch_replication_qc(
         double *Zb  = (double *)malloc((size_t)max_cn * sizeof(double));
         double *Yb  = (double *)malloc((size_t)max_cn * sizeof(double));
         double *Xb  = (double *)malloc((size_t)max_cn * sizeof(double));
+        double *residual = NULL;
         int alloc_ok = (obs && Zb && Yb && Xb);
 
         /* Null-calibration batches mix crop sizes and can be smaller than the
@@ -1018,6 +1169,7 @@ void batch_replication_qc(
             /* Fit support = owning mask plus a physical one-voxel shell.
              * Background voxels in another labelled cell are never included. */
             int n_vox = 0;
+            int peak_owned = -1;
             for (int iz = bz0; iz <= bz1; iz++)
                 for (int iy = by0; iy <= by1; iy++)
                     for (int ix = bx0; ix <= bx1; ix++) {
@@ -1026,6 +1178,9 @@ void batch_replication_qc(
                                              iz, iy, ix, center_shell_nm,
                                              z_step_nm, xy_pixel_nm)) {
                             obs[n_vox] = image[idx];
+                            if (mask_labels[idx] == c + 1 && isfinite(image[idx]) &&
+                                (peak_owned < 0 || image[idx] > obs[peak_owned]))
+                                peak_owned = n_vox;
                             Zb[n_vox]  = (double)iz;
                             Yb[n_vox]  = (double)iy;
                             Xb[n_vox]  = (double)ix;
@@ -1069,6 +1224,38 @@ void batch_replication_qc(
             int nfev1 = 0;
             int rc1 = fit_1spot(obs, Zb, Yb, Xb, n_vox, p1_seed, lo1, hi1,
                                 max_iter_lm, params1, &sse1, &nfev1);
+            /* A broad midpoint can be a poor start for separated peaks.
+             * Minimize the same M1 objective on the same support. Never
+             * select a trial by how favourable it makes the M2 decision.
+             * The peak must belong to this cell, even with a nonzero shell. */
+            if (has_fit1[c] == 2 && peak_owned >= 0 &&
+                (p1_seed[1] != Zb[peak_owned] || p1_seed[2] != Yb[peak_owned] ||
+                 p1_seed[3] != Xb[peak_owned])) {
+                p1_seed[1] = Zb[peak_owned];
+                p1_seed[2] = Yb[peak_owned];
+                p1_seed[3] = Xb[peak_owned];
+                double alt[NPAR1], alt_sse = INFINITY;
+                int alt_nfev = 0;
+                int alt_rc = fit_1spot(obs, Zb, Yb, Xb, n_vox, p1_seed, lo1, hi1,
+                                       max_iter_lm, alt, &alt_sse, &alt_nfev);
+                if (alt_rc == 0 && isfinite(alt_sse) &&
+                    (rc1 != 0 || alt_sse < sse1)) {
+                    memcpy(params1, alt, sizeof(params1));
+                    sse1 = alt_sse;
+                    rc1 = 0;
+                } else if (rc1 != 0 && alt_rc == 1 && isfinite(alt_sse) &&
+                           (rc1 != 1 || alt_sse < sse1)) {
+                    memcpy(params1, alt, sizeof(params1));
+                    sse1 = alt_sse;
+                    rc1 = 1;
+                }
+            }
+            if (has_fit1[c] == 2 && rc1 == 1 && isfinite(sse1)) {
+                /* Restart from the better finite iterate only when neither
+                 * original start converged. Keep the same acceptance tests. */
+                rc1 = fit_1spot_impl(obs, Zb, Yb, Xb, n_vox, params1, lo1, hi1,
+                                     max_iter_lm, 1, params1, &sse1, &nfev1);
+            }
             ri[12] = rc1;
             if (rc1 == -1 || rc1 == 2) { ri[0] = STATUS_1SPOT_FAIL_INVALID; continue; }
             if (rc1 != 0) { ri[0] = STATUS_1SPOT_FAIL_NONCONV; continue; }
@@ -1149,33 +1336,85 @@ void batch_replication_qc(
             double seeds[2][3];
             residual_seed_centers(obs, Zb, Yb, Xb, n_vox, params1, seeds);
             const double split[2] = {0.3, 0.5};
-            double params2[NPAR], sse2 = INFINITY;
+            double params2[NPAR] = {0}, sse2 = INFINITY;
+            double projected[2][4], stalled[NPAR] = {0}, stalled_sse = INFINITY;
+            int n_projected = 0;
             int pinned = 0, nfev = 0, rc = 1, n_starts = 0;
-            for (int si = 0; si < 2; si++) {
-                for (int ai = 0; ai < 2; ai++) {
-                    double f2 = split[ai];
-                    double p0[NPAR] = {
-                        (1.0-f2)*amp1, f2*amp1,
-                        cz1, cy1, cx1,
-                        seeds[si][0], seeds[si][1], seeds[si][2],
-                        sz_init, sy_init, sx_init, bg1,
-                    };
-                    double trial[NPAR], trial_sse = INFINITY;
-                    int trial_pinned = 0, trial_nfev = 0;
-                    int trial_rc = fit_2spot(obs, Zb, Yb, Xb, n_vox,
-                                             p0, lo, hi, max_iter_lm,
-                                             trial, &trial_sse,
-                                             &trial_pinned, &trial_nfev);
-                    n_starts++;
-                    if (trial_rc == 0 && isfinite(trial_sse) && trial_sse < sse2) {
-                        memcpy(params2, trial, sizeof(params2));
-                        sse2 = trial_sse;
-                        pinned = trial_pinned;
-                        nfev = trial_nfev;
-                        rc = 0;
+            enum { PROJECT = 4, SEARCH = 6, RESUME = 8 };
+            const double max_nested_sse = sse1 * (1.0 + 1e-6);
+            for (int start = 0; start <= RESUME; start++) {
+                const int retry = start >= PROJECT;
+                if (retry && (has_fit1[c] != 2 || sse2 <= max_nested_sse))
+                    break;
+                const int bounded = start >= SEARCH;
+                if (start == SEARCH) {
+                    if (!residual) residual = malloc((size_t)max_cn * sizeof(double));
+                    if (residual)
+                        n_projected = projection_seeds(obs, Zb, Yb, Xb, n_vox, params1,
+                                                       lo, hi, residual, projected);
+                }
+                int si = retry ? start % 2 : start / 2;
+                double f2 = split[start % 2];
+                double p0[NPAR] = {
+                    (1.0-f2)*amp1, f2*amp1,
+                    cz1, cy1, cx1,
+                    seeds[si][0], seeds[si][1], seeds[si][2],
+                    sz_init, sy_init, sx_init, bg1,
+                };
+                if (start == RESUME) {
+                    /* A promising start may have run out of steps before
+                     * satisfying the stopping test. Resume its actual fit. */
+                    if (!isfinite(stalled_sse)) break;
+                    memcpy(p0, stalled, sizeof(p0));
+                } else if (bounded) {
+                    /* With no positive projection, retry an original
+                     * amplitude split under the bounded solver. */
+                    if (si < n_projected) {
+                        p0[0] = amp1;
+                        p0[1] = projected[si][3];
+                        memcpy(p0+5, projected[si], 3*sizeof(double));
                     }
+                } else if (retry) {
+                    /* M2 nests M1. If the four starts failed or stopped
+                     * above M1's SSE, keep all of M1 and project its
+                     * residual onto the proposed second unit Gaussian.
+                     * This start cannot worsen M1's SSE. It still needs
+                     * a converged joint fit and all the usual checks. */
+                    double dot = 0.0, norm2 = 0.0;
+                    for (int k = 0; k < n_vox; ++k) {
+                        double unit = gauss3d(1., p0[5], p0[6], p0[7],
+                                              sz1, sy1, sx1, Zb[k], Yb[k], Xb[k]);
+                        double model = gauss3d(amp1, cz1, cy1, cx1,
+                                               sz1, sy1, sx1, Zb[k], Yb[k], Xb[k]);
+                        dot += (obs[k] - model - bg1) * unit;
+                        norm2 += unit * unit;
+                    }
+                    if (!(dot > 0.0) || !(norm2 > 0.0)) continue;
+                    p0[0] = amp1;
+                    p0[1] = dot / norm2;
+                }
+                double trial[NPAR], trial_sse = INFINITY;
+                int trial_pinned = 0, trial_nfev = 0;
+                int trial_rc = fit_2spot_impl(obs, Zb, Yb, Xb, n_vox,
+                                              p0, lo, hi, max_iter_lm, bounded,
+                                              trial, &trial_sse,
+                                              &trial_pinned, &trial_nfev);
+                n_starts++;
+                if (trial_rc == 1 && isfinite(trial_sse) && trial_sse < stalled_sse) {
+                    memcpy(stalled, trial, sizeof(stalled));
+                    stalled_sse = trial_sse;
+                }
+                if (trial_rc == 0 && isfinite(trial_sse) && trial_sse < sse2) {
+                    memcpy(params2, trial, sizeof(params2));
+                    sse2 = trial_sse;
+                    pinned = trial_pinned;
+                    nfev = trial_nfev;
+                    rc = 0;
                 }
             }
+            /* A failed search is not evidence for a single. Never substitute
+             * a zero-amplitude copy of M1 or clamp a reported residual. */
+            if (has_fit1[c] == 2 && sse2 > max_nested_sse) rc = 1;
             ri[13] = rc;
             ri[14] = nfev;
             ri[15] = n_starts;
@@ -1375,6 +1614,6 @@ void batch_replication_qc(
             ri[0]  = confirmed ? STATUS_CONFIRMED : STATUS_TESTED_NOT_CONFIRMED;
         }
 
-        free(obs); free(Zb); free(Yb); free(Xb);
+        free(obs); free(Zb); free(Yb); free(Xb); free(residual);
     }
 }

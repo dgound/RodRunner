@@ -570,7 +570,8 @@ static void build_and_resolve(const SpatialGraph *sg, const CrossingRecord *x, i
 
     /* Per-strand ordered crossing events */
     typedef struct { int seg; double t; int k; int over; } Ev;
-    Ev ev[MAX_STRANDS][MAX_CROSSINGS];
+    /* A self-crossing contributes both events to the same strand. */
+    Ev ev[MAX_STRANDS][2 * MAX_CROSSINGS];
     int nev[MAX_STRANDS];
     memset(nev, 0, sizeof(nev));
     for (int k = 0; k < nx; k++) {
@@ -675,7 +676,7 @@ static int yamada_polynomial(const double *strands, const int *strand_lens, int 
                              double tol, int tries, unsigned long long seed, int max_crossings,
                              LPoly *result) {
     if (n_strands > MAX_STRANDS) return -3;
-    if (max_crossings > MAX_CROSSINGS) max_crossings = MAX_CROSSINGS;
+    if (max_crossings < 1 || max_crossings > MAX_CROSSINGS) return -3;
 
     SpatialGraph sg; sg.n_strands = n_strands;
     int total = 0;
@@ -704,11 +705,13 @@ static int yamada_polynomial(const double *strands, const int *strand_lens, int 
 
     CrossingRecord xg[MAX_CROSSINGS], best_x[MAX_CROSSINGS];
     int best_nx = -1, saw_cap = 0;
-    unsigned long long rng = seed ? seed : 42;
+    /* Only seed zero gets the original XY view. Other seeds must start
+     * independently even when that view has <= 2 crossings. */
+    unsigned long long rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
 
     for (int trial = 0; trial < tries; trial++) {
         double R[9] = {1,0,0, 0,1,0, 0,0,1};
-        if (trial > 0) random_rotation(R, &rng);
+        if (trial > 0 || seed != 0) random_rotation(R, &rng);
         rotate_segments(seg6, rseg, n_seg, R);
         int cap = (best_nx < 0) ? max_crossings : MIN(best_nx, max_crossings);
         int nx = find_crossings(rseg, meta3, n_seg, xg, cap);
@@ -844,11 +847,14 @@ int assign_sisters(double *comp1, double *comp2, int n, int circular, int dim_ma
  *    Mirrors topology_core.analyze_theta_pattern.
  *    pattern_status: 0 not_theta_ori_not_doubled, 1 not_theta_one_sided,
  *                    2 fully_doubled_not_theta, 3 theta_pattern_supported,
- *                    4 theta_pattern_discordant
+ *                    4 theta_pattern_discordant, 5 indeterminate_ori,
+ *                    6 indeterminate_completion, 7 full_candidate_incomplete
  *    trace_status:   0 theta_traceable, 1 theta_geometry_incomplete,
  *                    2 theta_not_traceable
  *    Returns 0, or -1 if doubled is not a subset of evaluable / bad input.
  * ======================================================================== */
+int topology_pattern_version(void) { return 2; }
+
 int theta_pattern(int n, int ori, int ter, unsigned doubled, unsigned evaluable,
                   int *pattern_status, int *trace_status,
                   int *replicated, int *n_replicated,
@@ -857,6 +863,18 @@ int theta_pattern(int n, int ori, int ter, unsigned doubled, unsigned evaluable,
     if (n < 3 || n > 32 || ori < 0 || ori >= n || ter < 0 || ter >= n || ori == ter) return -1;
     unsigned universe = (n == 32) ? 0xFFFFFFFFu : ((1u << n) - 1u);
     if ((doubled & ~universe) || (evaluable & ~universe) || (doubled & ~evaluable)) return -1;
+
+    /* Follow the endpoint hierarchy before inspecting the two arms.
+     * Here evaluable means a doublet or a supported single. */
+    *n_replicated = *n_unreplicated = *n_discordant = *n_unevaluable = 0;
+    *trace_status = 2;
+    if (!(evaluable & (1u << ori))) { *pattern_status = 5; return 0; }
+    if (!(doubled & (1u << ori))) { *pattern_status = 0; return 0; }
+    if (!(evaluable & (1u << ter))) { *pattern_status = 6; return 0; }
+    if (doubled & (1u << ter)) {
+        *pattern_status = doubled == universe ? 2 : 7;
+        return 0;
+    }
 
     int armf[32], armr[32], nf = 0, nr = 0;
     for (int i = ori;; i = (i + 1) % n) { armf[nf++] = i; if (i == ter) break; }
@@ -869,10 +887,7 @@ int theta_pattern(int n, int ori, int ter, unsigned doubled, unsigned evaluable,
     for (int i = 0; i < runr; i++) coherent |= 1u << armr[i];
     unsigned discordant = doubled & ~coherent;
 
-    *n_replicated = 0; *n_unreplicated = 0;
-    if (!((doubled >> ori) & 1u)) *pattern_status = 0;
-    else if (runf < 2 || runr < 2) *pattern_status = 1;
-    else if (coherent == universe) *pattern_status = 2;
+    if (runf < 2 || runr < 2) *pattern_status = 1;
     else {
         for (int i = runf - 1; i >= 0; i--) replicated[(*n_replicated)++] = armf[i];
         for (int i = 1; i < runr; i++) replicated[(*n_replicated)++] = armr[i];
@@ -1131,8 +1146,7 @@ int compute_linking(const double *loop_a, int na, const double *loop_b, int nb,
  *     Both loops are re-drawn `draws` times with independent Gaussian noise
  *     (sigma_xy on x and y, sigma_z on z, xorshift64* + Box-Muller, seeded)
  *     and the modal linking number of each draw is compared to `nominal`.
- *     Draws whose perturbed loops fail validation or have no generic
- *     projection are counted in *n_invalid and do not count as agreement.
+ *     Geometry failures and inconclusive projections are counted separately.
  * ======================================================================== */
 
 static inline double unit_uniform(unsigned long long *s) {
@@ -1146,17 +1160,35 @@ static inline double gaussian(unsigned long long *s) {
     return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
 }
 
-int link_perturbation(const double *loop_a, int na, const double *loop_b, int nb,
+/* Refit the unordered pairs in every draw. A global sister swap is the
+ * same assignment. assign_sisters sorts its inputs in place, so use copies. */
+static int reassign_draw(double *a, double *b, int n, int circular) {
+    double x[MAX_LOCI*3], y[MAX_LOCI*3], cost, second;
+    int path[MAX_LOCI], changed = 0;
+    memcpy(x, a, 3*n*sizeof(double));
+    memcpy(y, b, 3*n*sizeof(double));
+    double new_a[MAX_LOCI*3], new_b[MAX_LOCI*3];
+    if (assign_sisters(x, y, n, circular, 7, path, &cost, &second, new_a, new_b)) return -1;
+    int first = pt_equal(a, new_a);
+    for (int i = 1; i < n; i++)
+        if (pt_equal(a + i*3, new_a + i*3) != first) { changed = 1; break; }
+    memcpy(a, new_a, 3*n*sizeof(double));
+    memcpy(b, new_b, 3*n*sizeof(double));
+    return changed;
+}
+
+int link_perturbation_v2(const double *loop_a, int na, const double *loop_b, int nb,
                       int n_projections, double phase, double tol,
                       int draws, double sigma_xy, double sigma_z,
                       unsigned long long seed, int nominal,
-                      int *n_agree, int *n_invalid) {
-    if (na > MAX_POINTS || nb > MAX_POINTS || na < 1 || nb < 1) return -30;
-    if (draws < 1 || n_projections < 1) return -31;
+                      int min_valid, double min_stability,
+                      int *n_agree, int *n_invalid, int *n_unknown, int *n_changed) {
+    if (na != nb || na > MAX_LOCI || na < 3) return -30;
+    if (draws < 1 || n_projections < 1 || n_projections > 65536) return -31;
     double A[MAX_POINTS*3], B[MAX_POINTS*3];
     int values[n_projections];
     unsigned long long rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
-    *n_agree = 0; *n_invalid = 0;
+    *n_agree = *n_invalid = *n_unknown = *n_changed = 0;
     for (int d = 0; d < draws; d++) {
         for (int i = 0; i < na; i++) {
             A[i*3]   = loop_a[i*3]   + sigma_xy * gaussian(&rng);
@@ -1168,9 +1200,15 @@ int link_perturbation(const double *loop_a, int na, const double *loop_b, int nb
             B[i*3+1] = loop_b[i*3+1] + sigma_xy * gaussian(&rng);
             B[i*3+2] = loop_b[i*3+2] + sigma_z  * gaussian(&rng);
         }
+        int change = reassign_draw(A, B, na, 1);
+        if (change < 0) return -30;
+        *n_changed += change;
         int ln, nv, modal; double dist;
         int rc = compute_linking(A, na, B, nb, n_projections, phase, tol,
                                  values, &ln, &nv, &modal, &dist);
+        if (rc == -21 || (rc == 0 && (nv < min_valid || modal < min_stability*nv))) {
+            (*n_unknown)++; continue;
+        }
         if (rc != 0) { (*n_invalid)++; continue; }
         if (ln == nominal) (*n_agree)++;
     }
@@ -1183,29 +1221,32 @@ int link_perturbation(const double *loop_a, int na, const double *loop_b, int nb
  *     Gaussian noise, the two fork vertices are recomputed from the perturbed
  *     neighbours (boundary-midpoint or pair-midpoint model), the strands are
  *     validated and the normalized polynomial recomputed and compared with
- *     `nominal_norm` (POLY_SIZE coefficients). Draws failing validation or
- *     without a generic projection count in *n_invalid; draws above the
- *     crossing cap count in *n_unknown; neither counts as agreement.
+ *     `nominal_norm` (POLY_SIZE coefficients). Geometry failures count in
+ *     *n_invalid. Projections above the cap or without a generic view count
+ *     in *n_unknown. *n_capped is a subset of *n_unknown.
  * ======================================================================== */
 
 static void midpoint3(const double *a, const double *b, double *out) {
     for (int d = 0; d < 3; d++) out[d] = (a[d] + b[d]) / 2.0;
 }
 
-int theta_perturbation(const double *singles, int n_single,
+int theta_perturbation_v2(const double *singles, int n_single,
                        const double *sister_a, const double *sister_b, int n_double,
                        int boundary_midpoint, double tol, int tries,
                        unsigned long long seed, int max_crossings,
                        int draws, double sigma_xy, double sigma_z,
                        const int *nominal_norm,
-                       int *n_agree, int *n_invalid, int *n_unknown) {
-    if (n_single < 1 || n_double < 1 || n_single + 2 * n_double + 6 > MAX_POINTS) return -30;
+                       int *n_agree, int *n_invalid, int *n_unknown,
+                       int *n_changed, int *n_capped) {
+    if (n_single < 1 || n_single > MAX_POINTS || n_double < 2 || n_double > MAX_LOCI ||
+        n_single + 2 * n_double + 6 > MAX_POINTS ||
+        max_crossings < 1 || max_crossings > MAX_CROSSINGS) return -30;
     if (draws < 1) return -31;
     double S[MAX_POINTS*3], A[MAX_POINTS*3], B[MAX_POINTS*3];
     double pts[MAX_POINTS*3];
     int lens[3] = {n_single + 2, n_double + 2, n_double + 2};
     unsigned long long rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
-    *n_agree = 0; *n_invalid = 0; *n_unknown = 0;
+    *n_agree = *n_invalid = *n_unknown = *n_changed = *n_capped = 0;
     for (int d = 0; d < draws; d++) {
         for (int i = 0; i < n_single; i++) {
             S[i*3]   = singles[i*3]   + sigma_xy * gaussian(&rng);
@@ -1220,6 +1261,9 @@ int theta_perturbation(const double *singles, int n_single,
             B[i*3+1] = sister_b[i*3+1] + sigma_xy * gaussian(&rng);
             B[i*3+2] = sister_b[i*3+2] + sigma_z  * gaussian(&rng);
         }
+        int change = reassign_draw(A, B, n_double, 0);
+        if (change < 0) return -30;
+        *n_changed += change;
         double f1[3], f2[3], m1[3], m2[3];
         midpoint3(A, B, m1);
         midpoint3(A + (n_double-1)*3, B + (n_double-1)*3, m2);
@@ -1240,8 +1284,9 @@ int theta_perturbation(const double *singles, int n_single,
         LPoly poly, norm;
         int ret = yamada_polynomial(pts, lens, 3, tol, tries, seed + 1 + (unsigned long long)d,
                                     max_crossings, &poly);
-        if (ret == -2) { (*n_unknown)++; continue; }
-        if (ret < 0) { (*n_invalid)++; continue; }
+        if (ret == -2) { (*n_unknown)++; (*n_capped)++; continue; }
+        if (ret == -1) { (*n_unknown)++; continue; }
+        if (ret < 0) return -30;
         poly_normalize(&poly, &norm);
         int same = 1;
         for (int e = -MAX_EXP; e <= MAX_EXP && same; e++) {

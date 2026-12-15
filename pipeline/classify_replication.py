@@ -154,9 +154,9 @@ def apply_coherence(confirmed, arm_a, arm_b, min_consecutive, min_ori_anchored):
 #: silently fails to be honoured on the other. `ownership_unevaluable` is
 #: deliberately absent from it, as are the fit failures.
 try:
-    from .replication_status import EVALUABLE_STATUSES as _EVALUABLE_STATUSES
+    from . import replication_status as _status
 except ImportError:
-    from replication_status import EVALUABLE_STATUSES as _EVALUABLE_STATUSES
+    import replication_status as _status
 
 
 #: Default filename of the localization-attempt ledger, relative to --outdir.
@@ -380,17 +380,15 @@ def _ownership_rejected(row) -> bool:
         return False
 
 
-def _sets_for_walk(rows, active_filters=()):
+def _sets_for_walk(rows, active_filters=(), *, legacy=False):
     """(confirmed, evaluated, failed) tp-index sets + suspect flags for one walk.
 
-    evaluated = the two-spot question was successfully answered
-                (not_suspect / tested_not_confirmed / confirmed).
+    evaluated = confirmed pair or affirmative support for one spot.
     failed    = the two-spot question was not answerable. A failed M2 fit is
                 not converted into negative one-spot evidence.
 
-    `active_filters` may demote a confirmation, never create one, and a demoted
-    locus stays EVALUATED -- it was measured, the answer is simply now read as
-    "not a confirmed two-spot" rather than as unanswerable.
+    Demotion cannot create a single. Only historical data without mask-aware
+    checks retain the original negative-test semantics.
 
     Strict centre ownership is different from a metric filter and is applied
     BEFORE any of this: an ownership-rejected locus is unevaluable in both
@@ -415,9 +413,9 @@ def _sets_for_walk(rows, active_filters=()):
             continue
         if conf and _passes_metric_filters(r, active_filters):
             confirmed.add(tp)
-        # NOTE: keyed on the ORIGINAL confirmation, so filtering can never push
-        # a measured locus into `failed`.
-        if conf or status in _EVALUABLE_STATUSES:
+            evaluated.add(tp)
+        elif (not conf and status == _status.SUPPORTED_SINGLE) or (
+                legacy and (conf or status in _status.LEGACY_EVALUABLE_STATUSES)):
             evaluated.add(tp)
         else:
             failed.add(tp)
@@ -519,7 +517,10 @@ def main() -> None:
 
     rows_by_walk = defaultdict(list)
     with open(args.replication_qc_csv, newline='') as handle:
-        for row in csv.DictReader(handle):
+        reader = csv.DictReader(handle)
+        legacy = not {'spot_evidence_reason', 'fit2_mask_edge'}.intersection(
+            reader.fieldnames or ())
+        for row in reader:
             try:
                 rows_by_walk[int(row['WalkID'])].append(row)
             except (TypeError, ValueError, KeyError):
@@ -625,7 +626,8 @@ def main() -> None:
     for wid in universe:
         rows = rows_by_walk.get(wid, [])
         # 1. original confirmations only -> 2. per-row metric filters
-        confirmed, evaluated, failed, pinned, merged = _sets_for_walk(rows, active)
+        confirmed, evaluated, failed, pinned, merged = _sets_for_walk(
+            rows, active, legacy=legacy)
         if not rows:
             # No replication measurement exists for this walk at all. Nothing is
             # manufactured: the loci the ledger records as attempted-and-
@@ -641,9 +643,14 @@ def main() -> None:
             if int(float(r.get('replication_confirmed', 0) or 0)))
         # 3./4. runs are built from the survivors, then coherence is applied at
         # walk level -- it needs the whole set plus the replichore arms.
+        before_coherence = confirmed.copy()
         confirmed = apply_coherence(
             confirmed, arm_a, arm_b,
             args.min_consecutive_run, args.min_ori_anchored_run)
+        if not legacy:
+            demoted = before_coherence - confirmed
+            evaluated -= demoted
+            failed |= demoted
         n_conf_after += len(confirmed)
         # 5. hand the final confirmation set to the hierarchy
         ann = classify_replication(
@@ -728,7 +735,8 @@ def main() -> None:
         'comparison': '>= threshold (a value exactly at the threshold passes)',
         'missing_or_non_finite_metric': 'fails, but only for an enabled filter',
         'filters_may': 'demote an existing confirmation only; never promote',
-        'demoted_locus_remains': 'evaluated (never failed, never missing)',
+        'demoted_locus_remains': 'evaluated' if legacy else 'unresolved',
+        'single_evidence': 'legacy' if legacy else _status.SUPPORTED_SINGLE,
         'metric_filters': [
             {'column': column, 'min': threshold} for column, threshold in active
         ],

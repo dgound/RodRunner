@@ -31,10 +31,9 @@ Pipeline overview
 9. Apply axis-specific smoothing to the robust per-TP drift:
      - X/Y: raw robust per-TP drift. Low-confidence TPs are linearly
        interpolated from neighboring valid TPs. No global smoothing.
-     - Z:   degree-Z_POLY_DEGREE polynomial fit through valid per-TP drift
-       (low-confidence TPs excluded from the fit). Simpler than a cubic
-       spline and harder to overfit — matters because Z has only 11 slices
-       and noisier fits.
+     - Z:   use a polynomial through the weighted estimates for smooth fields.
+       If consecutive reliable 488 measurements show a large step, use the
+       equal-weight median of retained Z displacements at each TP instead.
 10. Apply the final (dz, dy, dx) per TP to every 640 localization.
 
 Conventions
@@ -137,8 +136,9 @@ LOW_CONF_SPREAD_MULT      = 3.0    # low conf if drift MAD-sigma > mult * median
 
 # Axis-specific smoothing
 # X/Y use the raw robust per-TP drift; low-confidence TPs are linearly interpolated.
-# Z uses a low-degree polynomial fit to avoid overfitting its noisy per-TP estimates.
+# Z switches per Location, using the typical within-TP scatter of stable 488 ROIs.
 Z_POLY_DEGREE = 3
+Z_JUMP_SPREAD_MULT = 3.0
 
 # ---- Final movement filter on the full-coverage WalkIDs ----
 # Drop any WalkID whose drift-corrected 3D Euclidean displacement between
@@ -759,14 +759,14 @@ def smooth_xy_with_interp(all_tps: list[str], drift_raw: dict, low_conf: dict,
 
 
 def smooth_z_polynomial(all_tps: list[str], drift_raw: dict, low_conf: dict,
-                        ref_tp: str, degree: int) -> tuple[dict, dict, np.ndarray]:
+                        ref_tp: str, degree: int) -> tuple[dict, dict, np.ndarray, int]:
     """Fit a degree-N polynomial trend through valid per-TP Z drift.
 
     Low-confidence Z TPs and TPs with NaN Z drift are excluded from the fit,
     then the polynomial is evaluated at every TP. The polynomial is shifted
     so it passes through 0 at the reference TP.
 
-    Returns (smooth[tp] = z_px, source[tp], coeffs_array).
+    Returns (smooth[tp] = z_px, source[tp], coeffs_array, effective_degree).
     """
     t = np.array([tp_index(tp) for tp in all_tps])
     y = np.array([drift_raw[tp][0] for tp in all_tps], dtype=float)
@@ -813,6 +813,85 @@ def smooth_z_polynomial(all_tps: list[str], drift_raw: dict, low_conf: dict,
         else:
             source[tp] = 'poly'
     return smooth, source, coeffs, degree_effective
+
+
+def adaptive_z_drift(all_tps, ref_tp, drift_raw, low_conf, spread,
+                     per_roi_z, keep_z_mask, z_step_nm):
+    """Select one Z model per Location using only pass-2 488 measurements.
+
+    Keep the original weighted estimates in drift_z_raw. The step test and
+    direct correction use the same MAD-retained ROIs with equal weights.
+    The reference is zero by definition, so its spread provides no noise
+    estimate. Never infer a step across a gap or from an interpolated value.
+    """
+    t = np.array([tp_index(tp) for tp in all_tps])
+    raw = np.array([drift_raw[tp][AXIS_Z] for tp in all_tps])
+    sigma = np.array([spread[tp][AXIS_Z] for tp in all_tps])
+    low = np.array([low_conf[tp][AXIS_Z] for tp in all_tps], dtype=bool)
+    medians = np.full(len(t), np.nan)
+    for i, tp in enumerate(all_tps):
+        retained = per_roi_z[tp][keep_z_mask[tp][AXIS_Z], 1 + AXIS_Z]
+        if retained.size:
+            medians[i] = np.median(retained)
+
+    ref = all_tps.index(ref_tp)
+    valid = np.isfinite(raw) & np.isfinite(medians) & np.isfinite(sigma) & ~low
+    valid[ref] = False
+    if not valid.any():
+        raise RuntimeError('Z axis: no reliable non-reference 488 measurements.')
+    typical = float(np.median(sigma[valid]))
+    limit = Z_JUMP_SPREAD_MULT * typical
+    valid[ref] = True
+    medians[ref] = 0.0
+    adjacent = valid[1:] & valid[:-1] & (np.diff(t) == 1)
+    steps = np.diff(medians)
+    jumps = [
+        dict(from_tp=all_tps[i], to_tp=all_tps[i+1],
+             delta_nm=float(steps[i] * z_step_nm))
+        for i in np.flatnonzero(adjacent & (np.abs(steps) > limit))
+    ]
+    degree = None
+    coefficients = None
+    if jumps:
+        method = 'direct_median'
+        # all_tps is in acquisition order. np.interp holds the nearest
+        # reliable value outside the observed interval.
+        times = t[valid]
+        values = np.interp(t, times, medians[valid])
+        applied = {}
+        source = {}
+        for i, tp in enumerate(all_tps):
+            applied[tp] = float(values[i])
+            if tp == ref_tp:
+                source[tp] = 'reference'
+            elif valid[i]:
+                source[tp] = method
+            elif t[i] < times[0] or t[i] > times[-1]:
+                source[tp] = 'nearest'
+            else:
+                source[tp] = 'interpolated'
+    else:
+        method = 'polynomial'
+        applied, source, coeffs, degree = smooth_z_polynomial(
+            all_tps, drift_raw, low_conf, ref_tp, degree=Z_POLY_DEGREE)
+        coefficients = coeffs.tolist()
+
+    def nm(value):
+        return float(value * z_step_nm) if np.isfinite(value) else None
+
+    qc = {
+        'method': method, 'reference_tp': ref_tp, 'z_step_nm': z_step_nm,
+        'median_spread_nm': nm(typical), 'jump_spread_multiple': Z_JUMP_SPREAD_MULT,
+        'jump_threshold_nm': nm(limit), 'jumps': jumps,
+        'polynomial_degree': degree, 'polynomial_coefficients_px': coefficients,
+        'timepoints': {
+            tp: dict(source=source[tp], low_confidence=bool(low[i]),
+                     n_kept=int(keep_z_mask[tp][AXIS_Z].sum()), spread_nm=nm(sigma[i]),
+                     raw_nm=nm(raw[i]), median_nm=nm(medians[i]), applied_nm=nm(applied[tp]))
+            for i, tp in enumerate(all_tps)
+        },
+    }
+    return applied, source, qc
 
 
 # ----------------------------------------------------------------------------
@@ -1196,14 +1275,19 @@ def main():
         print('  XY: raw robust + linear interp of low-conf/missing TPs')
         y_smooth, y_src = smooth_xy_with_interp(all_tps, drift_raw, low_conf, ref_tp, axis_idx=AXIS_Y)
         x_smooth, x_src = smooth_xy_with_interp(all_tps, drift_raw, low_conf, ref_tp, axis_idx=AXIS_X)
-    print(f'  Z: degree-{Z_POLY_DEGREE} polynomial trend through valid TPs')
-
-    z_smooth, z_src, z_coeffs, z_poly_degree_effective = smooth_z_polynomial(
-        all_tps, drift_raw, low_conf, ref_tp, degree=Z_POLY_DEGREE)
-    # Reproducibility breadcrumb: Z polynomial coefficients (high-order first)
-    print(f'  Z polynomial: degree {z_poly_degree_effective}, coeffs '
-          f'[{", ".join(f"{c:+.4e}" for c in z_coeffs)}] (px, high-order first)',
-          file=sys.stderr)
+    z_smooth, z_src, z_qc = adaptive_z_drift(
+        all_tps, ref_tp, drift_raw, low_conf, spread, per_roi_z, keep_z_mask, Z_STEP_NM)
+    print(f'  Z: {z_qc["method"]}, {len(z_qc["jumps"])} jumps '
+          f'(threshold {z_qc["jump_threshold_nm"]:.1f} nm)')
+    for jump in z_qc['jumps']:
+        print(f'    {jump["from_tp"]} -> {jump["to_tp"]}: {jump["delta_nm"]:+.1f} nm')
+    if z_qc['polynomial_degree'] is not None:
+        coeffs = z_qc['polynomial_coefficients_px']
+        print(f'  Z polynomial: degree {z_qc["polynomial_degree"]}, coeffs '
+              f'[{", ".join(f"{c:+.4e}" for c in coeffs)}] (px, high-order first)',
+              file=sys.stderr)
+    with open(os.path.join(OUTDIR, 'drift_z_qc.json'), 'w') as fh:
+        json.dump(z_qc, fh, indent=2, allow_nan=False)
 
     drift_final = {tp: (z_smooth[tp], y_smooth[tp], x_smooth[tp]) for tp in all_tps}
     drift_source = {tp: (z_src[tp], y_src[tp], x_src[tp]) for tp in all_tps}
@@ -1409,7 +1493,9 @@ def main():
         'n_stable_xy': len(stable_xy),
         'n_stable_z':  len(stable_z),
         'n_low_conf_x': len(low_x), 'n_low_conf_y': len(low_y), 'n_low_conf_z': len(low_z),
-        'z_poly_degree': int(z_poly_degree_effective),
+        'z_poly_degree': z_qc['polynomial_degree'],
+        'z_method': z_qc['method'],
+        'z_jumps': z_qc['jumps'],
         'breakdown_xy': breakdown_xy,
         'breakdown_z':  breakdown_z,
         'tp_cov_min': tp_cov_min,
@@ -1850,7 +1936,13 @@ def make_drift_model_qc(all_tps, ref_tp, pos_488, stable_xy, stable_z,
     _plot_axis(axes[0, 1], 'Y', dy_raw, dy_f, lc_y, 'blue')
     axes[0, 1].set_title(f'A. Y drift — measured vs applied ({source})')
     _plot_axis(axes[0, 2], 'Z', dz_raw, dz_f, lc_z, 'green')
-    axes[0, 2].set_title(f'A. Z drift — raw robust vs applied (Z-stable pool, n={len(stable_z)}, poly{Z_POLY_DEGREE})')
+    z_description = (f'poly{summary_metrics["z_poly_degree"]}'
+                     if summary_metrics['z_method'] == 'polynomial'
+                     else f'direct median, {len(summary_metrics["z_jumps"])} jumps')
+    for jump in summary_metrics['z_jumps']:
+        axes[0, 2].axvline(tps_sorted.index(jump['to_tp']) - 0.5,
+                           color='darkorange', linestyle=':', linewidth=1.5)
+    axes[0, 2].set_title(f'A. Z drift — measured vs applied (n={len(stable_z)}, {z_description})')
 
     # ----- Row 2: retained counts, drift-estimate spread, decoupled fiducial distribution -----
     ax = axes[1, 0]
@@ -2029,7 +2121,7 @@ def make_drift_model_qc(all_tps, ref_tp, pos_488, stable_xy, stable_z,
     xy_description = ('XY from 488 tiles, fiducials for residual QC' if field_xy
                       else 'X/Y raw+interp')
     fig.suptitle(
-        f'Drift Correction QC — {xy_description}, Z poly{Z_POLY_DEGREE}\n'
+        f'Drift Correction QC — {xy_description}, Z {z_description}\n'
         f'tp_coverage={tp_cov_min:.2f}  |  XY-stable={m["n_stable_xy"]} / Z-stable={m["n_stable_z"]} / sampled={m["n_sampled"]}  |  '
         f'[all] median |res| X={m["median_abs_x_nm"]:.1f}, Y={m["median_abs_y_nm"]:.1f}, Z={m["median_abs_z_nm"]:.1f} nm  |  '
         f'[retained] X={m["median_abs_x_nm_ret"]:.1f}, Y={m["median_abs_y_nm_ret"]:.1f}, Z={m["median_abs_z_nm_ret"]:.1f} nm',
