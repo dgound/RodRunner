@@ -74,7 +74,329 @@ def _run_batch(*, second_center=None, sigma_z=5.0, sigma_z_max=0.0,
     return out_floats, out_ints
 
 
+def _run_clipped_fit(key, max_iter=200):
+    """Fit a noisy broad peak clipped by an elliptical ownership mask."""
+    from scipy.ndimage import gaussian_filter
+
+    def ip(a):
+        return a.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+
+    shape = (11, 11, 15)
+    _, y, x = np.indices(shape)
+    labels = (((y - 5) / 5)**2 + ((x - 7) / 6)**2 <= 1).astype(np.int32)
+    box = np.array([0, 10, 0, 10, 0, 14], np.int32)
+    mode = np.array([rq._fit_start_mode(dict(mask_aware_qc=True))], np.int32)
+    rng = np.random.default_rng(key)
+    center = rng.uniform([-5, 0, 0], [12, 10, 14])
+    sigma = rng.uniform([1.5, 1, 1], [12, 6, 6])
+    noise = gaussian_filter(rng.normal(size=shape), .95)
+    image = 200 + _gaussian_grid(shape, 1000, center, sigma)
+    image += noise * (rng.uniform(50, 250) / noise.std())
+    peak = np.unravel_index(np.where(labels, image, -np.inf).argmax(), shape)
+    seed = np.r_[1000., peak, 3., 2., 2., 200.]
+    f, b = np.zeros(rq.NCOLS_FLOAT), np.zeros(rq.NCOLS_INT, np.int32)
+    rq._BACKEND.batch_replication_qc(
+        rq._as_double_ptr(image), ip(labels), *shape, ip(box), ip(mode),
+        rq._as_double_ptr(seed), 1, 2.5, 1.5, .05, 2., .25, 20.,
+        500., .5, 0., 0., 0., 0., 0., 0., 100., 102.39, 20, max_iter,
+        rq._as_double_ptr(f), ip(b))
+    return image, labels, f, b
+
+
 class ReplicationQCTest(unittest.TestCase):
+    def test_masked_optimizer_recovers_clipped_and_nested_fits(self):
+        # Seeds 36 and 6 used to exhaust M1 and M2 respectively. For 41 and
+        # 66, both proposed projections were nonpositive and M2 ended worse.
+        for key in (36, 6, 41, 66):
+            with self.subTest(seed=key):
+                image, labels, f, b = _run_clipped_fit(key)
+                shape = image.shape
+                self.assertIn(b[0], (3, 4))
+                self.assertEqual(tuple(b[12:14]), (0, 0))
+                self.assertLessEqual(f[13], f[12] * (1 + 1e-6))
+                # Verify the returned parameters, not just the reported SSE.
+                owned = labels == 1
+                m1 = f[39] + _gaussian_grid(shape, f[20], f[36:39], f[21:24])
+                m2 = f[40] + sum(_gaussian_grid(shape, amp, pos, f[6:9][::-1])
+                                 for amp, pos in zip(f[4:6], (f[24:27], f[27:30])))
+                for model, sse in ((m1, f[12]), (m2, f[13])):
+                    np.testing.assert_allclose(((image - model)[owned]**2).sum(),
+                                               sse, rtol=1e-10)
+                self.assertTrue(all(labels[tuple(np.floor(pos + .5).astype(int))]
+                                    for pos in (f[36:39], f[24:27], f[27:30])))
+
+    def test_exhausted_retries_leave_spot_count_unknown(self):
+        # Give M1 enough steps to converge and deliberately starve M2.
+        _, _, f, b = _run_clipped_fit(6, max_iter=8)
+        self.assertEqual(tuple(b[12:14]), (0, 1))
+        self.assertEqual(b[0], 5)
+        self.assertTrue(np.isfinite(f[12]))
+        self.assertTrue(np.isnan(f[13]))
+        self.assertEqual(rq._spot_count(rq.status_label(b[0]), 0, True), '')
+
+    def test_two_spot_retry_recovers_nested_model_residual(self):
+        # The same brightest-voxel M1 seed isolates the M2 fallback.
+        from scipy.ndimage import gaussian_filter
+        shape = (13, 17, 21)
+        noise = gaussian_filter(np.random.default_rng(3).normal(size=shape), .85)
+        image = 100 + _gaussian_grid(shape, 1000, (6, 8, 10), (4, 2, 2.4))
+        image += noise * 50 / noise.std()
+        seed = np.r_[1000., np.unravel_index(image.argmax(), shape), 4., 2., 2.4, 100.]
+        labels = np.ones(shape, np.int32)
+        box = np.array([0, 12, 0, 16, 0, 20], np.int32)
+
+        def ip(a):
+            return a.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+
+        def run(mask_aware):
+            mode = rq._fit_start_mode(dict(mask_aware_qc=mask_aware))
+            f, b = np.zeros(rq.NCOLS_FLOAT), np.zeros(rq.NCOLS_INT, np.int32)
+            rq._BACKEND.batch_replication_qc(
+                rq._as_double_ptr(image), ip(labels), *shape, ip(box),
+                ip(np.array([mode], np.int32)), rq._as_double_ptr(seed), 1,
+                2.5, 1.5, .05, 2., .25, 20., 500., .5, 0., 0., 0., 0.,
+                0., 0., 100., 102.39, 20, 200, rq._as_double_ptr(f), ip(b))
+            return f, b
+
+        before, old = run(False)
+        after, updated = run(True)
+        self.assertEqual(old[15], 4)
+        self.assertGreater(before[13], before[12])
+        self.assertEqual(before[12], after[12])
+        self.assertIn(updated[15], (5, 6))
+        self.assertLess(after[13], after[12])
+        self.assertEqual(updated[0], 3)
+
+    def test_multistart_recovers_pairs_from_a_broad_midpoint(self):
+        shape = (15, 19, 23)
+        labels = np.ones(shape, np.int32)
+        box = np.array([0, 14, 0, 18, 0, 22], np.int32)
+        center = np.array([7., 9., 11.])
+
+        def ip(a):
+            return a.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+
+        def run(image, xyz, mode):
+            seed = np.r_[1000., xyz, 2., 2.4, 2.4, 100.]
+            f, b = np.zeros(rq.NCOLS_FLOAT), np.zeros(rq.NCOLS_INT, np.int32)
+            rq._BACKEND.batch_replication_qc(
+                rq._as_double_ptr(image), ip(labels), *shape, ip(box),
+                ip(np.array([mode], np.int32)), rq._as_double_ptr(seed), 1,
+                2.5, 1.5, .05, 2., .25, 20., 500., .5, 0., 0., 0., 0.,
+                0., 0., 200., 101.51, 20, 200, rq._as_double_ptr(f), ip(b))
+            return f, b
+
+        rng = np.random.default_rng(20261213)
+        cfg = dict(mask_aware_qc=True, se_correction_factor=10,
+                   min_spot_sep_xy_nm=500, min_spot_sep_nm=500)
+        for angle in np.arange(5)*.56:
+            delta = np.array([.6, 900*np.cos(angle)/101.51, 900*np.sin(angle)/101.51])
+            image = 100. + rng.normal(0, 3, shape)
+            for amp, xyz in ((900., center-delta/2), (810., center+delta/2)):
+                image += _gaussian_grid(shape, amp, xyz, (1.8, 1.65, 1.75))
+            f, b = run(image, center, rq._fit_start_mode(cfg))
+            self.assertEqual(rq._post_fit_checks(
+                f, b, cfg, True, image, labels, 1, 1)[0], 'pass')
+            self.assertAlmostEqual(f[19], 900., delta=3.)
+            peak = np.unravel_index(np.argmax(image), shape)
+            peak_fit, _ = run(image, peak, 1)
+            self.assertLessEqual(f[12], peak_fit[12] * (1+1e-10))
+
+    def test_single_support_requires_compact_stable_signal_and_ownership(self):
+        f, b = np.zeros(rq.NCOLS_FLOAT), np.zeros(rq.NCOLS_INT, int)
+        f[2], f[12], f[13] = 50., 10000., 9900.  # residual RMS 10
+        f[4:6], f[20:24] = [250., 10.], [250., 2., 1., 1.]
+        f[35], f[36:39] = 11, [5., 2., 2.]
+        b[0], b[1], b[20], b[21] = 3, 100, 1, 1
+        image = np.ones((11, 5, 5))
+        labels = np.ones(image.shape, int)
+        seed = dict(z=5, y=2, x=2, center_usable='1')
+
+        def result():
+            return rq._single_evidence(f, b, dict(xy_pixel_nm=100),
+                                       seed, image, labels, 1, 1)[0]
+
+        # A very weak second component can win BIC in correlated noise.
+        for score in (-20., -19.9, 0., 50.):
+            f[2] = score
+            self.assertEqual(result(), rq.STATUS_SUPPORTED_SINGLE)
+        for slot, value in ((2, np.nan), (13, 10001.), (13, 7900.), (5, 125.),
+                            (20, 49.), (21, 3.5), (22, 1.6), (38, 2.6),
+                            (36, np.nan), (4, np.nan)):
+            with self.subTest(slot=slot, value=value):
+                old, f[slot] = f[slot], value
+                self.assertEqual(result(), rq.STATUS_UNRESOLVED)
+                f[slot] = old
+        for slot in (3, 12, 13, 20, 21, 22, 23):
+            b[slot] ^= 1
+            self.assertEqual(result(), rq.STATUS_UNRESOLVED)
+            b[slot] ^= 1
+        # A small pinned noise component is allowed only with minimal gain.
+        b[10] = 1
+        self.assertEqual(result(), rq.STATUS_SUPPORTED_SINGLE)
+        f[5] = 21
+        self.assertEqual(result(), rq.STATUS_UNRESOLVED)
+        f[5], f[13] = 10., 9400.
+        self.assertEqual(result(), rq.STATUS_UNRESOLVED)
+        b[10], b[8], f[5] = 0, 1, 31.
+        self.assertEqual(result(), rq.STATUS_UNRESOLVED)
+        f[5] = 10.
+        self.assertEqual(result(), rq.STATUS_SUPPORTED_SINGLE)
+        seed['center_usable'] = '0'
+        self.assertEqual(result(), rq.STATUS_UNRESOLVED)
+        seed['center_usable'] = '1'
+        labels[5,2,2] = 0
+        self.assertEqual(result(), rq.STATUS_UNRESOLVED)
+
+    def test_single_shape_uses_physical_width_and_crop_depth(self):
+        f, b = np.zeros(rq.NCOLS_FLOAT), np.zeros(rq.NCOLS_INT, int)
+        f[2], f[12], f[13] = 50., 10000., 9900.
+        f[4:6], f[20:24] = [250., 10.], [250., 3., 4., 4.]
+        f[35], f[36:39] = 3.5, [5., 2., 2.]
+        b[0], b[1], b[20], b[21] = 3, 100, 1, 1
+        seed = dict(z=5, y=2, x=2)
+        def reason(pixel, planes):
+            return rq._single_fit_reason(f, b, dict(xy_pixel_nm=pixel),
+                                         seed, planes)
+        self.assertIsNone(reason(100., 10))
+        self.assertEqual(reason(101., 10), 'broad_or_elongated_m1')
+        self.assertEqual(reason(100., 9), 'insufficient_z_span')
+
+    def test_failed_and_out_of_range_fits_have_no_spot_count(self):
+        for code in range(5, 11):
+            self.assertEqual(rq._spot_count(rq.status_label(code), 0, True), '')
+        self.assertEqual(rq._spot_count('tested_not_confirmed', 0, False), '')
+        self.assertEqual(rq._spot_count('tested_not_confirmed', 0, True), '')
+        self.assertEqual(rq._spot_count('unresolved', 0, True), '')
+        self.assertEqual(rq._spot_count('supported_single', 0, True), 1)
+        self.assertEqual(rq._spot_count('confirmed', 1, True), 2)
+
+    def test_mask_contact_uses_actual_faces_and_active_neighbor_peaks(self):
+        labels = np.ones((3, 9, 10), dtype=np.int32)
+        image = np.zeros_like(labels, dtype=float)
+        image[1, 4, 5] = 100
+        image[1, 4, 6] = 150
+
+        def check(x):
+            return rq._mask_evidence(image, labels, 1,
+                                     [(1, 2, 2), (1, 4, x)], 2)
+
+        self.assertEqual(check(5.4999999), (False, False))
+        labels[1, 4, 6] = 0
+        self.assertEqual(check(5.4999999), (True, False))
+        labels[1, 4, 6] = 2
+        self.assertEqual(check(5.4999999), (True, True))
+        self.assertEqual(check(5.1), (False, True))
+        self.assertEqual(check(6.), (True, False))
+        labels[1, 4, 6] = 3  # inactive sentinel
+        self.assertEqual(check(5.1), (False, False))
+        labels[1, 4, 6] = 2
+        image[1, 4, 6] = 50
+        self.assertEqual(check(5.1), (False, False))
+        image[1, 4, 7] = 100
+        self.assertEqual(check(6.5000001), (True, False))
+
+    def test_effective_xy_bound_and_packed_bootstrap_offset(self):
+        cfg = dict(mask_aware_qc=True, se_correction_factor=10,
+                   min_spot_sep_nm=500, min_spot_sep_xy_nm=500)
+        f, i = np.zeros(41), np.zeros(24, dtype=int)
+        i[3] = i[8] = i[19] = 1
+        f[3], f[31], f[32] = 800, 5, 790.2
+        f[19], f[33], f[34] = 550, 4, 542.16
+        self.assertEqual(rq._separation_bounds(f, True, cfg), (702, 471.6))
+        self.assertEqual(rq._separation_bounds(f, False, cfg), (471.6, 471.6))
+        legacy = dict(cfg, mask_aware_qc=False)
+        self.assertEqual(rq._separation_bounds(f, True, legacy), (702, 542.16))
+        image = np.ones((3, 5, 12))
+        mask = np.ones_like(image, dtype=int)
+        mask[:, :, 10:] = 2
+        for offset in (0, 431):
+            f[24:30] = (1, 2, 2+offset, 1, 2, 9.4999999+offset)
+            f[19] = 550
+            def check():
+                return rq._post_fit_checks(f, i, cfg, True, image, mask, 1, 2, offset)[0]
+            self.assertEqual(check(), 'ownership')
+            f[19] = 650
+            self.assertEqual(check(), 'ownership')
+            f[29] = 8.8 + offset
+            self.assertEqual(check(), 'pass')
+            f[19] = 550
+            self.assertEqual(check(), 'xy')
+            f[33] = np.nan
+            self.assertEqual(check(), 'xy')
+            f[33] = 4
+
+    def test_neighbor_signal_fitted_at_mask_edge_is_unevaluable(self):
+        # The second focus is in cell 2, across the x=13.5 voxel face.
+        # The raw Gaussian optimizer can converge to x=13.49999997 in cell 1.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            shape = (21, 17, 23)
+            mask = np.zeros(shape, dtype=np.int32)
+            mask[:, 2:15, 2:14] = 1
+            mask[:, :, 14:] = 2
+            tifffile.imwrite(root / 'mask.tif', mask)
+            with (root / 'loc.csv').open('w', newline='') as handle:
+                writer = csv.writer(handle)
+                writer.writerow('tp WalkID z y x sigma_z sigma_y sigma_x amplitude background'.split())
+                for tp, x in [('TP002', 14.25), ('TP003', 12.0)]:
+                    image = 100 + _gaussian_grid(shape, 1000, (10, 8, 5), (3, 1.1, 1.1))
+                    image += _gaussian_grid(shape, 1000, (10, 8, x), (3, 1.1, 1.1))
+                    image += np.random.default_rng(7).normal(0, 3, shape)
+                    tifffile.imwrite(root / (tp + '.tif'), image)
+                    writer.writerow([tp, 0, 10, 8, 5, 3, 1.1, 1.1, 1200, 100])
+            cmd = [
+                sys.executable, str(PIPELINE / 'replication_qc.py'),
+                '--input_csv', str(root / 'loc.csv'), '--probe0_dir', tmpdir,
+                '--mask_path', str(root / 'mask.tif'), '--outdir', tmpdir,
+                '--output_prefix', 'test', '--segmentation-mode', '3d',
+                '--xy_pixel_nm', '102.39', '--z_step_nm', '100', '--sigma_z_max', '0',
+                '--center_shell_nm', '0', '--min_amp_recovery', '0',
+                '--require_two_lobe_for_confirmation', '--se_correction_factor', '10',
+                '--min_spot_sep_xy_nm', '500', '--min_spot_sep_nm', '500',
+                '--min_amp_ratio', '.5', '--delta_bic_thresh', '20']
+
+            def run(*flags):
+                result = subprocess.run(cmd + list(flags), capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                with (root / 'test_replication_qc.csv').open() as handle:
+                    return list(csv.DictReader(handle))
+
+            legacy, _ = run()
+            self.assertEqual(legacy['replication_confirmed'], '1')
+            edge, interior = run('--mask-aware-qc')
+            self.assertEqual(edge['status'], 'ownership_unevaluable')
+            self.assertEqual(edge['ownership_failure_reason'], 'm2_mask_edge')
+            self.assertEqual(edge['fit2_mask_edge'], '1')
+            self.assertEqual(edge['fit2_neighbor_peak'], '1')
+            self.assertEqual(edge['replication_confirmed'], '0')
+            self.assertEqual(edge['n_spots_best'], '')
+            self.assertEqual(edge['fit2_converged'], '1')
+            self.assertEqual(interior['replication_confirmed'], '1')
+            self.assertEqual(interior['n_spots_best'], '2')
+            # One draw cannot establish q <= 0.01 for this one-candidate TP.
+            _, rejected = run('--mask-aware-qc', '--auto_null_bootstrap_reps', '1',
+                              '--auto_null_max_reps', '1', '--auto_fdr_q', '0.01')
+            self.assertEqual(rejected['replication_physical_pass'], '1')
+            self.assertEqual(rejected['auto_calibration_pass'], '0')
+            self.assertEqual(rejected['replication_confirmed'], '0')
+            self.assertEqual(rejected['status'], 'unresolved')
+            self.assertEqual(rejected['spot_evidence_reason'], 'calibration_rejected')
+            self.assertEqual(rejected['n_spots_best'], '')
+            self.assertEqual(rejected['fit2_converged'], '1')
+            metadata = json.loads((root / 'test_auto_calibration.json').read_text())
+            self.assertEqual(metadata['model_policy']['optimizer'], rq.MASK_AWARE_OPTIMIZER)
+            self.assertIn(rq.MASK_AWARE_OPTIMIZER, rejected['calibration_version'])
+
+    def test_bboxes_keep_original_slots_when_a_cell_leaves_the_field(self):
+        masks = np.zeros((3, 10, 10), dtype=np.int32)
+        masks[1, 2:4, 7:9] = 1
+        # Last original ID 2 has completely left the field.
+        for sentinel in (0, 3):
+            masks[0, 2:4, 7:9] = sentinel
+            boxes = rq.compute_bboxes(masks, pad_xy=1, pad_z=0, n_cells=2)
+            np.testing.assert_array_equal(boxes, [[1, 1, 1, 4, 6, 9], [0]*6])
+
     def test_zgated_qc_blocks_inactive_owned_xy_from_background_shell(self):
         labels_2d = np.array([[1, 2], [0, 0]], dtype=np.int32)
         effective = np.zeros((3, 2, 2), dtype=np.int32)

@@ -31,10 +31,16 @@ closed.  The selection calculation uses XY only.  After a component is
 selected, its complete drift-corrected XYZ coordinate is retained in the
 derived trace.
 
-For v2, a confident single is specifically an evaluated
-`tested_not_confirmed` locus; for v3 it is an evaluable locus without a primary
-resolved lateral two-component call.  Missing, failed, or merely unqualified
-rows are never used as trace neighbours or calibration links.  The coordinate
+For current mask-aware v2, only `supported_single` can supply a single
+anchor. A negative test alone, a rejected q-value, and an unresolved or
+unowned spot cannot train the cutoff or anchor a trace. Historical
+`legacy_v2_checks` reproduces the old `tested_not_confirmed` convention.
+The current `supported_m1_v2` rule identifies one visible spot. Closely
+spaced copies can be indistinguishable. The merge checks for consistent
+single evidence across Locations. The policy version prevents reuse of
+a frozen cutoff across rules.
+The v3 salvage adapter uses an evaluable locus without a primary resolved
+lateral two-component call. The coordinate
 input must carry the drift vector: missing drift fails closed rather than
 silently combining a raw component centre with corrected neighbour positions.
 

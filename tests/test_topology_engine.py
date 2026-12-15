@@ -74,6 +74,29 @@ class EngineTest(unittest.TestCase):
 
 
 class ThetaPatternTest(EngineTest):
+    def test_all_eight_locus_patterns_respect_the_replication_hierarchy(self):
+        from replication_detection import build_replichores, classify_replication
+        arms = build_replichores(0, 4, 0, 7)
+        for states in itertools.product("DS?", repeat=len(ORDER)):
+            doubled = {i for i, s in enumerate(states) if s == "D"}
+            usable = {i for i, s in enumerate(states) if s != "?"}
+            ann = classify_replication(doubled, usable, set(), *arms, 0, 4)
+            pattern = self.engine.theta_pattern(
+                LAYOUT, sum(1 << i for i in doubled), sum(1 << i for i in usable))
+            state = ann["replication_state"]
+            self.assertEqual(pattern.status == "fully_doubled_not_theta",
+                             bool(ann["FullyReplicated"]), states)
+            if state in {"indeterminate_ori", "indeterminate_completion",
+                         "full_candidate_incomplete"}:
+                self.assertEqual(pattern.status, state, states)
+            if pattern.status.startswith("theta_pattern"):
+                self.assertEqual(state, "active_replicating", states)
+            if pattern.trace_status == "theta_traceable":
+                self.assertEqual(len(usable), len(ORDER), states)
+                self.assertIn("E", pattern.unreplicated_path, states)
+                self.assertEqual(set(pattern.replicated_path),
+                                 {ORDER[i] for i in doubled}, states)
+
     def test_coherent_two_sided_pattern_is_traceable(self):
         result = self.engine.theta_pattern(LAYOUT, mask("ABH"), mask(ORDER))
         self.assertEqual(result.status, "theta_pattern_supported")
@@ -110,6 +133,18 @@ class ThetaPatternTest(EngineTest):
     def test_doubled_must_be_evaluable(self):
         with self.assertRaises(TopologyDetectionError):
             self.engine.theta_pattern(LAYOUT, mask("ABH"), mask("ABCDEFG"))
+
+    def test_endpoints_precede_arm_continuity(self):
+        for doubled, usable, status in (
+                ("BH", "BCDEFGH", "indeterminate_ori"),
+                ("ABH", "ABCDFGH", "indeterminate_completion"),
+                ("AE", ORDER, "full_candidate_incomplete"),
+                ("ABCDEH", ORDER, "full_candidate_incomplete"),
+                ("ABEFGH", ORDER, "full_candidate_incomplete")):
+            with self.subTest(doubled=doubled, usable=usable):
+                r = self.engine.theta_pattern(LAYOUT, mask(doubled), mask(usable))
+                self.assertEqual((r.status, r.trace_status), (status, "theta_not_traceable"))
+                self.assertEqual((r.replicated_path, r.unreplicated_path), ((), ()))
 
 
 def pair(a, b):
@@ -168,6 +203,30 @@ class SisterAssignmentTest(EngineTest):
 
 
 class ThetaYamadaTest(EngineTest):
+    def test_independent_first_views_even_when_xy_is_crossing_free(self):
+        strands = [[(0, 0, 0), p, (2, 0, 0)]
+                   for p in ((1, 1, 1), (1, -1, 1), (1, 0, -1))]
+        xy, rotated = [self.engine.yamada(strands, tries=1, seed=i, max_crossings=8)
+                       for i in (0, 1)]
+        self.assertEqual((xy.crossings, rotated.crossings), (0, 1))
+        self.assertEqual(xy.normalized_terms, rotated.normalized_terms)
+
+    def test_cap_exceeding_engine_storage_is_rejected(self):
+        with self.assertRaisesRegex(TopologyDetectionError, "max_crossings"):
+            self.engine.yamada(planar_theta(), tries=1, seed=0,
+                               max_crossings=self.engine.max_crossings + 1)
+
+    def test_reassignment_of_open_sisters_precedes_validation(self):
+        # Crossing sister paths become two straight strands after reassignment.
+        a = [(2, 1, 0), (0, -1, 0), (-2, 1, 0)]
+        b = [(2, -1, 0), (0, 1, 0), (-2, -1, 0)]
+        counts = self.engine.theta_perturbation(
+            [(1, 0, 0), (0, 0, 0), (-1, 0, 0)], a, b,
+            boundary_midpoint=False, tries=12, seed=18, max_crossings=6,
+            draws=8, sigma_xy=0, sigma_z=0, details=True,
+            nominal_terms=((4, -1), (3, -1), (2, -2), (1, -1), (0, -1)))
+        self.assertEqual((counts.agree, counts.reassigned), (8, 8))
+
     def test_planar_theta_polynomial_is_stable_across_seeds(self):
         strands = planar_theta()
         self.engine.validate_theta(strands)
@@ -240,6 +299,16 @@ class ThetaYamadaTest(EngineTest):
 
 
 class LinkTest(EngineTest):
+    def test_reassignment_recovers_hopf_loops_after_one_pair_swap(self):
+        a, b = hopf_loops(20)
+        nominal = self.engine.linking(a, b, n_projections=96).linking_number
+        a[3], b[3] = b[3], a[3]
+        counts = self.engine.link_perturbation(
+            a, b, n_projections=96, draws=8, sigma_xy=0, sigma_z=0,
+            seed=3, nominal=nominal, details=True)
+        self.assertEqual((counts.agree, counts.reassigned), (8, 8))
+        self.assertEqual((counts.unknown, counts.invalid), (0, 0))
+
     def test_hopf_link_and_unlink(self):
         first, second = hopf_loops()
         linked = self.engine.linking(first, second, n_projections=96)

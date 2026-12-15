@@ -54,7 +54,7 @@ class V2Fixture:
         for index, tp in enumerate(ORDER):
             evidence.append({
                 'tp': tp, 'WalkID': walk_id,
-                'status': 'tested_not_confirmed',
+                'status': 'supported_single',
                 'replication_confirmed': 0,
             })
             coordinates.append({
@@ -89,7 +89,7 @@ class V2Fixture:
                 row = {
                     'tp': tp, 'WalkID': walk_id,
                     'status': status_overrides.get(
-                        tp, 'confirmed' if call else 'tested_not_confirmed'),
+                        tp, 'confirmed' if call else 'supported_single'),
                     'replication_confirmed': int(call),
                 }
                 components = calls.get(tp)
@@ -154,12 +154,48 @@ def _config(inputs, *, min_links=100):
 
 
 class TraceSalvageV2BehaviorTest(unittest.TestCase):
+    def test_unresolved_and_generic_nondetections_cannot_anchor(self):
+        from pipeline.trace_salvage import _normalize_evidence
+        for status in ('tested_not_confirmed', 'unresolved', 'ownership_unevaluable'):
+            row = dict(status=status, replication_confirmed=0)
+            ev = _normalize_evidence(row, 'v2')
+            self.assertFalse(ev.confident_single)
+            self.assertFalse(ev.evaluable)
+        legacy = dict(status='tested_not_confirmed', replication_confirmed=0)
+        self.assertTrue(_normalize_evidence(
+            legacy, 'v2', legacy_v2_checks=True).confident_single)
+
     def _calibrated_fixture(self, root):
         fixture = V2Fixture(root)
         for location in ('A', 'B', 'C'):
             for walk_id in range(1, 21):
                 fixture.add_clean_walk(location, walk_id)
         return fixture
+
+    def test_single_policy_changes_require_consistent_evidence_and_new_cutoffs(self):
+        from dataclasses import replace
+        from pipeline.trace_salvage import TraceSalvageError, _validate_policy
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self._calibrated_fixture(Path(directory))
+            old = _config(fixture.finish())
+            prior = fit_policy(old)
+            current = replace(old, single_evidence_policy='supported_m1_v2')
+            with self.assertRaisesRegex(TraceSalvageError, 'policy mismatch'):
+                fit_policy(current)
+            for item in current.locations:
+                rows = _read_rows(item.evidence_csv)
+                for row in rows:
+                    row['single_evidence_policy'] = 'supported_m1_v2'
+                fixture._write(Path(item.evidence_csv),
+                               EVIDENCE_FIELDS + ['single_evidence_policy'], rows)
+            _validate_policy(current, fit_policy(current))
+            with self.assertRaisesRegex(TraceSalvageError, 'disagrees'):
+                _validate_policy(current, prior)
+            rows[-1]['single_evidence_policy'] = 'supported_m1_v1'
+            fixture._write(Path(item.evidence_csv),
+                           EVIDENCE_FIELDS + ['single_evidence_policy'], rows)
+            with self.assertRaisesRegex(TraceSalvageError, 'policy mismatch'):
+                fit_policy(current)
 
     def test_strict_acceptance_rejections_endpoints_and_complete_semantics(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -283,10 +319,14 @@ class TraceSalvageV2BehaviorTest(unittest.TestCase):
             self.assertEqual(
                 audit[('C', 110, 'TP002')]['TraceSalvageReason'],
                 'missing_required_coordinates')
+            # All three links are exactly at the inclusive 100 nm limit.
             for tp in ('TP002', 'TP003'):
-                self.assertEqual(
-                    audit[('C', 105, tp)]['TraceSalvageReason'],
-                    'not_isolated_between_confident_singles')
+                row = audit[('C', 105, tp)]
+                self.assertEqual(row['TraceSalvageReason'], 'pair_salvaged')
+                self.assertEqual(row['SelectedComponent'], '1')
+                self.assertEqual(float(row['BestPathXYNm']), 300)
+                self.assertLessEqual(float(row['BestToRunnerRatio']), .8)
+            self.assertEqual(walks[('C', 105)]['TraceSalvagedLociCount'], '2')
             self.assertEqual(
                 audit[('C', 106, 'TP006')]['TraceSalvageReason'],
                 'endpoint_never_salvaged')
@@ -320,6 +360,65 @@ class TraceSalvageV2BehaviorTest(unittest.TestCase):
             self.assertEqual(twice['TraceSalvagedLociCount'], '2')
             self.assertEqual(twice['TraceUnresolvedDoubletLociCount'], '0')
             self.assertEqual(twice['TraceSalvagedTPs'], 'TP002;TP004')
+
+    def test_adjacent_pair_requires_clear_winner_and_all_three_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = self._calibrated_fixture(root / 'inputs')
+            for walk, left, right in (
+                    (201, (2, 2), (3, 9)),       # exact tie
+                    (202, (2, 3.1), (3, 9)),     # paths 300, 320
+                    (203, (1.5, 8), (3, 9)),     # middle link 150
+                    (204, (2.5, 8), (3, 9))):    # first link 150
+                fixture.add_walk('C', walk, calls={
+                    'TP002': tuple((0, 4, x) for x in left),
+                    'TP003': tuple((0, 4, x) for x in right)})
+            inputs = fixture.finish()
+            for minimum, folder in ((100, 'cal'), (10000, 'no_cal')):
+                run_dataset(_config(inputs, min_links=minimum), root / folder,
+                            'v2', diagnostics=True)
+                rows = [r for r in _read_rows(root / folder / 'v2_trace_salvage_full_schema.csv')
+                        if int(r['OriginalWalkID']) >= 201 and r['tp'] in ('TP002', 'TP003')]
+                self.assertEqual(len(rows), 8)
+                for r in rows:
+                    if minimum == 10000:
+                        reason = 'pair_calibration_unavailable'
+                    elif int(r['OriginalWalkID']) <= 202:
+                        reason = 'pair_winner_not_clear'
+                    else:
+                        reason = 'pair_winning_link_exceeds_calibration'
+                    self.assertEqual(r['TraceSalvageReason'], reason)
+                    self.assertEqual(r['TraceSalvagedMultiSpot'], '1')
+                    self.assertEqual(r['TraceUnresolvedDoubletLociCount'], '2')
+                    self.assertEqual(r['TraceSalvaged'], '0')
+
+    def test_unusable_one_spot_does_not_erase_a_doublet_or_allow_pair_salvage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = self._calibrated_fixture(root / 'inputs')
+            for walk, tps in ((201, (2,)), (202, (2, 3)), (203, (0,))):
+                fixture.add_walk('C', walk, calls={
+                    ORDER[i]: ((0, 4, i), (0, 4, i+6)) for i in tps})
+            inputs = fixture.finish()
+            for loc, rows in fixture.coordinates.items():
+                for row in rows:
+                    rejected = (row['WalkID'] >= 201 and
+                                row['tp'] == ('TP000' if row['WalkID'] == 203 else 'TP002'))
+                    row.update(CenterOwnershipValid=int(not rejected),
+                               CenterOwnershipUsable=int(not rejected))
+                fixture._write(fixture.root / loc / 'drift_corrected.csv',
+                               COORDINATE_FIELDS + ['CenterOwnershipValid', 'CenterOwnershipUsable'], rows)
+            run_dataset(_config(inputs), root / 'out', 'v2')
+            rows = [r for r in _read_rows(root / 'out' / 'v2_trace_salvage_full_schema.csv')
+                    if int(r['OriginalWalkID']) >= 201 and r['replication_confirmed'] == '1']
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                self.assertEqual(row['RawTwoComponentCall'], '1')
+                self.assertEqual(row['TraceSalvaged'], '0')
+                self.assertEqual(row['TraceSalvagedMultiSpot'], '1')
+                self.assertEqual(row['TraceLocusState'], 'doublet_unresolved')
+                if row['tp'] != 'TP003':
+                    self.assertEqual(row['TraceSalvageReason'], 'unusable_one_spot_center')
 
     def test_leave_one_location_out_calibration_has_no_target_leakage(self):
         with tempfile.TemporaryDirectory() as directory:

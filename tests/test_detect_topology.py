@@ -6,9 +6,11 @@ from pathlib import Path
 import tempfile
 import sys
 import unittest
+from unittest.mock import patch
 
 PIPELINE = Path(__file__).resolve().parents[1] / "pipeline"
 sys.path.insert(0, str(PIPELINE))
+import detect_topology as dt
 from detect_topology import ENGINE_SO, TopologyDetectionError, detect  # noqa: E402
 
 
@@ -44,7 +46,7 @@ class DetectTopologyTest(unittest.TestCase):
     def _sha256(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def _inputs(self, *, duplicate=False, v2=False):
+    def _inputs(self, *, duplicate=False, v2=False, link_offset=100.0):
         locus_path = self.root / "loci.csv"
         coordinate_path = self.root / "coordinates.csv"
         locus_fields = [
@@ -86,7 +88,7 @@ class DetectTopologyTest(unittest.TestCase):
         }
         angle = [2.0 * math.pi * index / len(ORDER) for index in range(len(ORDER))]
         link_a = [(100.0 * math.cos(a), 100.0 * math.sin(a), 0.0) for a in angle]
-        link_b = [(100.0 + 100.0 * math.cos(a), 0.0,
+        link_b = [(link_offset + 100.0 * math.cos(a), 0.0,
                    100.0 * math.sin(a)) for a in angle]
 
         for walk in (7, 9):
@@ -203,7 +205,128 @@ class DetectTopologyTest(unittest.TestCase):
             self.assertEqual(link["PerturbationStable"], "1")
             self.assertGreaterEqual(float(link["PerturbationAgreement"]), 0.95)
 
-    def test_legacy_full_schema_mode_is_explicit_and_reconstructs_geometry(self):
+    def test_zero_linking_number_is_not_an_unlink_verdict(self):
+        loci, coordinates = self._inputs(link_offset=500.0)
+        paths = detect(
+            locus_results=loci, coordinates_csv=coordinates,
+            config_path=self.config, reduction_manifest=self.reduction_manifest,
+            output_dir=self.root / "zero", perturb_xy_nm=0, perturb_z_nm=0,
+            perturb_draws=5, evaluate_yamada_polynomial=False)
+        _, links = self._read(paths["link_summary"])
+        self.assertEqual(links[0]["LinkingNumber"], "0")
+        self.assertEqual(links[0]["LinkStatus"], "nominal_zero_linking_number")
+        self.assertEqual(links[0]["DrawsEvaluated"], "5")
+        self.assertEqual(links[0]["ProjectionsValid"], "96")
+
+    def test_no_link_projection_keeps_geometry_and_reports_unknown(self):
+        loci, coordinates = self._inputs()
+        with patch.object(dt.Engine, "linking", side_effect=dt.NoProjection("no view")):
+            paths = detect(
+                locus_results=loci, coordinates_csv=coordinates,
+                config_path=self.config, reduction_manifest=self.reduction_manifest,
+                output_dir=self.root / "missing-view", evaluate_yamada_polynomial=False)
+        _, links = self._read(paths["link_summary"])
+        self.assertEqual(links[0]["LinkStatus"], "link_unknown")
+        self.assertEqual(links[0]["ProjectionsValid"], "0")
+        self.assertEqual(links[0]["LinkingNumber"], "")
+        self.assertEqual(len(self._read(paths["link_points"])[1]), 2 * len(ORDER))
+
+    def test_single_result_cannot_establish_projection_stability(self):
+        result = dt.Yamada(((0, 1),), ((0, 1),), 2, 2, 1)
+        self.assertEqual(dt.Projections([result], 3, 0).stable, "")
+        self.assertEqual(dt.Projections([], 4, 0).stable, "")
+        other = result._replace(normalized_terms=((0, -1),), seed=2)
+        self.assertEqual(dt.Projections([result, other], 2, 0).stable, 0)
+
+    def test_partial_projection_results_are_retained(self):
+        loci, coordinates = self._inputs()
+        terms = ((4, -1), (3, -1), (2, -2), (1, -1), (0, -1))
+        result = dt.Yamada(terms, terms, 2, 2, 1)
+        outcomes = [dt.CrossingsExceeded(), result, result,
+                    dt.NoProjection(), dt.CrossingsExceeded(), dt.CrossingsExceeded()]
+        with patch.object(dt.Engine, "yamada", side_effect=outcomes):
+            paths = detect(
+                locus_results=loci, coordinates_csv=coordinates,
+                config_path=self.config, reduction_manifest=self.reduction_manifest,
+                output_dir=self.root / "partial", yamada_seeds=(0, 1, 2),
+                perturb_draws=5, theta_perturb_draws=5, perturb_xy_nm=0, perturb_z_nm=0)
+        _, rows = self._read(paths["theta_summary"])
+        row = rows[0]
+        self.assertEqual(row["ThetaStatus"], "theta_unknown")
+        self.assertEqual(row["YamadaNormalized"], dt._format_laurent(terms))
+        self.assertEqual(row["ProjectionStable"], "1")
+        self.assertEqual(row["PrimaryCapped"], "1")
+        self.assertEqual(row["AlternateCapped"], "2")
+        self.assertEqual(row["AlternateNoProjection"], "1")
+        self.assertEqual(row["ForkModelStable"], "")
+        self.assertTrue(self._read(paths["theta_points"])[1])
+
+    def test_duplicate_seeds_do_not_count_as_independent_views(self):
+        loci, coordinates = self._inputs()
+        with self.assertRaisesRegex(TopologyDetectionError, "distinct"):
+            detect(locus_results=loci, coordinates_csv=coordinates,
+                   config_path=self.config, reduction_manifest=self.reduction_manifest,
+                   output_dir=self.root / "duplicate", yamada_seeds=(0, 0))
+
+    def test_unknown_draws_are_not_changes_or_automatic_agreement(self):
+        cases = [
+            ((38, 0, 12), "inconclusive", 1.0, 0),
+            ((38, 12, 0), "inconclusive", 1.0, 0),
+            ((0, 0, 50), "inconclusive", "", 0),
+            ((48, 0, 2), "stable", 1.0, 0),
+            ((47, 0, 0), "changed", 47/50, 3),
+        ]
+        for (agree, invalid, unknown), status, fraction, changed in cases:
+            with self.subTest(agree=agree, invalid=invalid):
+                counts = dt.DrawCounts(agree, invalid, unknown, 0, unknown)
+                row = dt._draw_summary(counts, 50)
+                self.assertEqual(row["PerturbationStatus"], status)
+                self.assertEqual(row["PerturbationAgreement"], fraction)
+                self.assertEqual(row["PerturbationInvalid"], invalid/50)
+                self.assertEqual(row["PerturbationUnknown"], unknown/50)
+                self.assertEqual(row["DrawsChanged"], changed)
+
+    def test_repeat_noise_uses_original_complete_cells_before_filtering(self):
+        cfg = dt.load_config(self.config)
+        rep, fixed = dt._noise_plan(cfg, {"status": "ok", "repeat_pair": ["TP000", "TP006"]},
+                                    None, None, None)
+        self.assertIsNone(fixed)
+        for i in range(101):
+            key = ("example", "FOV-A", i)
+            for tp in ORDER[:-1] if i == 100 else ORDER:
+                rep.observe(key + (tp,), (1, 1, 1))
+            sign = (-1) ** i
+            rep.observe(key + ("TP006",), (1+3*sign, 1+4*sign, 1+8*sign))
+        xy, z, meta = rep.estimate()
+        self.assertAlmostEqual(xy, 1.4826 * 5 / 2)
+        self.assertAlmostEqual(z, 1.4826 * 8 / math.sqrt(2))
+        self.assertEqual(meta["full_coverage_pairs"], 100)
+        with self.assertRaisesRegex(TopologyDetectionError, "need 100"):
+            dt.RepeatNoise(("TP000", "TP006"), cfg.layout).estimate()
+
+    def test_noise_overrides_and_fallback_are_explicit(self):
+        cfg = dt.load_config(self.config)
+        quality = {"status": "ok", "repeat_pair": ["TP000", "TP006"]}
+        self.assertEqual(dt._noise_plan(cfg, quality, None, 0, 0),
+                         (None, (0, 0, {"source": "fixed_override"})))
+        self.assertEqual(dt._noise_plan(cfg, {}, None, None, None),
+                         (None, (20, 80, {"source": "fixed_fallback"})))
+        with self.assertRaisesRegex(TopologyDetectionError, "choose"):
+            dt._noise_plan(cfg, quality, quality["repeat_pair"], 20, 80)
+        with self.assertRaisesRegex(TopologyDetectionError, "finite"):
+            dt._noise_plan(cfg, {}, None, float("nan"), 80)
+
+    def test_metadata_cannot_override_calibrated_geometry(self):
+        cfg = dt.load_config(self.config)
+        sidecar = dict(dataset="example", chromosome_order=list(ORDER),
+                       ori_tp=cfg.layout.ori, ter_tp=cfg.layout.ter,
+                       geometry={"xy_pixel_nm": 20, "z_step_nm": 1})
+        (self.root / "trace_salvage_config.json").write_text(json.dumps(sidecar))
+        with self.assertRaisesRegex(TopologyDetectionError, "calibrated config"):
+            dt._run_metadata(self.root / "trace_salvage_full_schema.csv", cfg,
+                             {("example", "Location-01", 0): None}, calibrated=True)
+
+    def test_legacy_inputs(self):
         loci, coordinates = self._inputs()
         _, locus_rows = self._read(loci)
         _, coordinate_rows = self._read(coordinates)
@@ -249,8 +372,16 @@ class DetectTopologyTest(unittest.TestCase):
                     for component in (1, 2) for axis in ("z", "y", "x")
                 },
             })
-        legacy = self.root / "legacy_full_schema.csv"
+        legacy = self.root / "legacy_trace_salvage_full_schema.csv"
         self._write(legacy, fields, rows)
+        pipeline_config = dict(dataset="new-dataset", chromosome_order=list(range(6)),
+                               ori_tp=0, ter_tp=3,
+                               geometry={"xy_pixel_nm": 1.0, "z_step_nm": 1.0})
+        sidecar = self.root / "legacy_trace_salvage_config.json"
+        sidecar.write_text(json.dumps(pipeline_config))
+        wrong = json.loads(self.config.read_text())
+        wrong["geometry"]["xy_pixel_nm"] = 103.28
+        self.config.write_text(json.dumps(wrong))
         paths = detect(
             locus_results=legacy, coordinates_csv=legacy,
             config_path=self.config, reduction_manifest=None,
@@ -262,10 +393,18 @@ class DetectTopologyTest(unittest.TestCase):
         self.assertFalse(manifest["publication_calibrated"])
         self.assertFalse(manifest["ownership_required"])
         self.assertFalse(manifest["yamada_evaluated"])
+        self.assertEqual(manifest["geometry"]["source"], "trace_salvage_config")
+        self.assertEqual(manifest["geometry"]["xy_pixel_nm"], 1)
+        self.assertEqual(manifest["input_sha256"]["trace_salvage_config"], self._sha256(sidecar))
         _, theta = self._read(paths["theta_summary"])
         _, links = self._read(paths["link_summary"])
         self.assertEqual(theta[0]["ThetaStatus"], "nominal_theta_geometry")
         self.assertEqual(links[0]["LinkStatus"], "nominal_linked_polygon")
+        (self.root / "walk_quality.json").write_text(json.dumps(wrong["geometry"]))
+        with self.assertRaisesRegex(TopologyDetectionError, "conflicting pipeline geometry"):
+            detect(locus_results=legacy, coordinates_csv=legacy, config_path=self.config,
+                   reduction_manifest=None, output_dir=self.root / "inconsistent",
+                   evidence_mode="legacy-full-schema")
 
     def test_v2_and_duplicate_locus_inputs_fail_closed(self):
         loci, coordinates = self._inputs(v2=True)

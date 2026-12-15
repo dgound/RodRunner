@@ -35,13 +35,17 @@ def _row(tp, confirmed=1, status='confirmed', **metrics):
 class PostHocFilterTest(unittest.TestCase):
     """The candidate confirmation policies must only ever demote."""
 
-    def test_demoted_confirmation_stays_evaluated_not_failed(self):
+    def test_demoted_confirmation_is_unresolved_except_in_legacy_mode(self):
         rows = [_row(17, delta_BIC=100)]
         confirmed, evaluated, failed, _, _ = _sets_for_walk(
             rows, [('delta_BIC', 2000.0)])
         self.assertEqual(confirmed, set())      # demoted
-        self.assertEqual(evaluated, {17})       # still measured
-        self.assertEqual(failed, set())         # never unanswerable
+        self.assertEqual(evaluated, set())
+        self.assertEqual(failed, {17})
+        _, evaluated, failed, _, _ = _sets_for_walk(
+            rows, [('delta_BIC', 2000.0)], legacy=True)
+        self.assertEqual(evaluated, {17})
+        self.assertEqual(failed, set())
 
     def test_value_exactly_at_threshold_passes(self):
         rows = [_row(17, delta_BIC=2000)]
@@ -55,8 +59,17 @@ class PostHocFilterTest(unittest.TestCase):
         confirmed, evaluated, failed, _, _ = _sets_for_walk(
             rows, [('delta_BIC', 2000.0)])
         self.assertEqual(confirmed, set())
-        self.assertEqual(evaluated, {17})
-        self.assertEqual(failed, set())
+        self.assertEqual(evaluated, set())
+        self.assertEqual(failed, {17})
+
+    def test_ambiguous_ter_does_not_establish_active_replication(self):
+        from pipeline.replication_detection import classify_replication
+        for status, expected in [('tested_not_confirmed', 'indeterminate_completion'),
+                                 ('unresolved', 'indeterminate_completion'),
+                                 ('supported_single', 'active_replicating')]:
+            rows = [_row(17), _row(7, 0, status), _row(16), _row(18)]
+            result = classify_replication(*_sets_for_walk(rows)[:3], ARM_A, ARM_B, 17, 7)
+            self.assertEqual(result['replication_state'], expected)
 
     def test_non_finite_metric_fails_only_when_filter_enabled(self):
         rows = [_row(17, delta_BIC='nan')]

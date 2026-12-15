@@ -41,7 +41,7 @@ class TraceSalvageTest(unittest.TestCase):
                 row = {"WalkID": walk_id, "tp": f"TP{tp:03d}"}
                 if schema == "v2":
                     row.update({"replication_confirmed": 0,
-                                "status": "tested_not_confirmed"})
+                                "status": "supported_single"})
                     prefix = "m2"
                 else:
                     row.update({"ResolvedLateralTwoComponentPrimary": 0,
@@ -176,16 +176,16 @@ class TraceSalvageTest(unittest.TestCase):
             evidence_rows.extend([
                 {"tp": "TP022_CYC022", "WalkID": 1,
                  "replication_confirmed": 0,
-                 "status": "tested_not_confirmed"},
+                 "status": "supported_single"},
                 {"tp": "TP023_CYC023", "WalkID": 1,
                  "replication_confirmed": 0,
-                 "status": "tested_not_confirmed"},
+                 "status": "supported_single"},
                 {"tp": "TP024_CYC024", "WalkID": 1,
                  "replication_confirmed": 0,
-                 "status": "tested_not_confirmed"},
+                 "status": "supported_single"},
                 {"tp": "TP002_CYC002", "WalkID": 99,
                  "replication_confirmed": 0,
-                 "status": "tested_not_confirmed"},
+                 "status": "supported_single"},
             ])
             _write_csv(evidence_path, evidence_fields, evidence_rows)
 
