@@ -95,6 +95,11 @@ class TraceSalvageConfig:
     def mask_aware(self) -> bool:
         return self.evidence_schema == "v2" and not self.legacy_v2_checks
 
+    @property
+    def preserve_confirmed_doublets(self) -> bool:
+        """Both v2 formats record a separate two-spot fit from the one-spot center."""
+        return self.evidence_schema == "v2"
+
 
 @dataclass(frozen=True)
 class _Evidence:
@@ -812,7 +817,7 @@ def fit_policy(config: TraceSalvageConfig) -> dict[str, Any]:
     (evidence, coordinates, summaries, _, input_hashes,
      _own_walks, ownership_loci, _own_sources) = _load_inputs(config)
     evidence = _censor_unowned_evidence(
-        evidence, ownership_loci, preserve_doublets=config.mask_aware)
+        evidence, ownership_loci, preserve_doublets=config.preserve_confirmed_doublets)
     links_by_location: dict[str, list[tuple[str, float]]] = defaultdict(list)
     clean_walks = Counter()
     order = config.chromosome_order
@@ -1640,7 +1645,7 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
     (evidence, coordinates, summaries, summary_fields, input_hashes,
      ownership_walks, ownership_loci, ownership_sources) = _load_inputs(config)
     evidence = _censor_unowned_evidence(
-        evidence, ownership_loci, preserve_doublets=config.mask_aware)
+        evidence, ownership_loci, preserve_doublets=config.preserve_confirmed_doublets)
     calibrations = policy["calibration"]["locations"]
     order = config.chromosome_order
     index_by_tp = {tp: index for index, tp in enumerate(order)}
@@ -2095,8 +2100,7 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
             "locus_universe": list(config.chromosome_order),
             "censored_loci": sum(
                 1 for key, valid in ownership_loci.items()
-                if not valid and not (config.mask_aware and key in evidence
-                                      and evidence[key].call)),
+                if not valid and not (key in evidence and evidence[key].call)),
             "ownership_complete_walks": sum(
                 1 for row in output_walk_rows
                 if str(row.get("CenterOwnershipComplete", "")).strip() == "1"),
@@ -2107,7 +2111,8 @@ def apply_policy(config: TraceSalvageConfig, policy: Mapping[str, Any],
             "salvage_policy": config.salvage_policy,
             "rule": (
                 ("unusable anchors are censored, confirmed doublets remain unresolved. "
-                 if config.mask_aware else "a non-usable locus is censored to unevaluable. ")
+                 if config.preserve_confirmed_doublets else
+                 "a non-usable locus is censored to unevaluable. ")
                 + "TraceSalvagedSingleSpotComplete requires "
                 "CenterOwnershipUsableComplete (or CenterOwnershipComplete "
                 "for legacy data)"),
